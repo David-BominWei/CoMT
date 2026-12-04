@@ -8,7 +8,8 @@ the importance ratio compares the wrong probabilities. `constraints` replays the
 returns, per position, what the guard allowed; the actor applies it to its logits (comt.guard_renorm).
 
 Rollout mode only (COMT_GUARD_RL=1): the soft bans and the no-repeat n-gram blocker of the evaluation mode are not
-replayed. The multi-image nudge (COMT_MI_NUDGE_P > 0) adds a random logit bias that cannot be replayed either.
+replayed. The multi-image nudge (COMT_MI_NUDGE_P > 0) adds a random logit bias that cannot be replayed, so GuardRules
+refuses to run with it.
 """
 import os
 
@@ -66,6 +67,9 @@ class GuardRules:
         self.point_budget = int(os.environ.get("COMT_POINT_BUDGET", "24"))
         if os.environ.get("COMT_GUARD_RL", "0") != "1":
             raise RuntimeError("guard_renorm replays the rollout-mode guard; set COMT_GUARD_RL=1")
+        if float(os.environ.get("COMT_MI_NUDGE_P", "0") or 0) > 0:
+            raise RuntimeError("guard_renorm cannot replay the random multi-image nudge; set COMT_MI_NUDGE_P=0 "
+                               "or comt.guard_renorm=false")
         self.loop_stop = os.environ.get("COMT_LOOP_STOP", "1") == "1"
         mode = os.environ.get("COMT_SAM_EMPTY_MODE", "choice")
         self.empty_choice = mode == "choice"            # "never" and "threshold:P" decide end vs empty deterministically
@@ -175,17 +179,37 @@ class GuardRules:
         return member.to(device), only.to(device)
 
 
-def renorm_log_probs(log_probs, rows, l_u, l_t, member, only):
-    """Log probabilities under the guard: log p(t) - log(probability mass of what the guard allowed).
+def renorm(log_probs, entropy, rows, l_u, l_t, member, only):
+    """Log probabilities and entropies under the guard (the distribution renormalised over what the guard allowed).
 
-    log_probs [nnz] (raw, from the fused head), rows [n] the constrained positions, l_u [n, |U|] and l_t [n] the
-    tempered logits of the universe tokens and of the sampled token there, member [n, |U|] / only [n] the guard's sets.
-    p(u) = exp(l_u - l_t + log p(t)) needs no full-vocabulary pass; gradients flow through all three.
+    log_probs [nnz] and entropy [nnz] (or None) of the unconstrained distribution, rows [n] the constrained positions,
+    l_u [n, |U|] and l_t [n] the tempered logits of the universe tokens and of the sampled token there, member [n, |U|]
+    and only [n] the guard's sets (only: the allowed set, else: the banned set). log p(u) = l_u - l_t + log p(t), so no
+    full-vocabulary pass is needed; gradients flow through all inputs.
+      allowed set A:  log q(t) = log p(t) - log P(A);            H = -sum_A q log q
+      banned set B:   log q(t) = log p(t) - log(1 - P(B));       H = (H_raw + sum_B p log p) / (1 - P(B)) + log(1 - P(B))
+    -> (log_probs, entropy) with the rows replaced (entropy None when not given).
     """
     import torch
     lp = log_probs[rows].float()
-    p = torch.exp(l_u.float() - l_t.float().unsqueeze(1) + lp.unsqueeze(1)).masked_fill(~member, 0.0).sum(-1)
-    new = torch.where(only, lp - torch.log(p.clamp(min=1e-30)), lp - torch.log1p(-p.clamp(max=1.0 - 1e-6)))
-    out = log_probs.clone()
-    out[rows] = new.to(out.dtype)
-    return out
+    logp_u = l_u.float() - l_t.float().unsqueeze(1) + lp.unsqueeze(1)
+    p_u = torch.exp(logp_u).masked_fill(~member, 0.0)
+    plogp = (p_u * logp_u).masked_fill(~member, 0.0).sum(-1)
+    mass = p_u.sum(-1)
+    z_ban = (1.0 - mass).clamp(min=1e-6)
+    z_only = mass.clamp(min=1e-30)
+    new_lp = torch.where(only, lp - torch.log(z_only), lp - torch.log(z_ban))
+    out_lp = log_probs.clone()
+    out_lp[rows] = new_lp.to(out_lp.dtype)
+    if entropy is None:
+        return out_lp, None
+    h = entropy[rows].float()
+    h_only = -(plogp / z_only - torch.log(z_only))          # -sum_A (p/Z) log(p/Z)
+    h_ban = (h + plogp) / z_ban + torch.log(z_ban)
+    out_h = entropy.clone()
+    out_h[rows] = torch.where(only, h_only, h_ban).to(out_h.dtype)
+    return out_lp, out_h
+
+
+def renorm_log_probs(log_probs, rows, l_u, l_t, member, only):
+    return renorm(log_probs, None, rows, l_u, l_t, member, only)[0]

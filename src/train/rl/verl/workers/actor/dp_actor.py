@@ -268,14 +268,9 @@ class DataParallelPPOActor(CoMTActorMixin, BasePPOActor):
                         labels=input_ids_rmpad_rolled,
                         inplace_backward=inplace_backward,
                     )
-                    if guard_spec is not None:   # [CoMT] comt.guard_renorm on the materialized logits
-                        from comt_rl.guard_rules import renorm_log_probs
-                        rows = guard_spec["rows"]
-                        log_probs = renorm_log_probs(log_probs, rows, logits_rmpad[rows][:, guard_spec["U"]],
-                                                     logits_rmpad[rows, input_ids_rmpad_rolled[rows]],
-                                                     guard_spec["member"], guard_spec["only"])
 
                     # compute entropy
+                    entropy_rmpad = None
                     if calculate_entropy:
                         if not self.config.entropy_checkpointing:
                             entropy_rmpad = self.compute_entropy_from_logits(logits_rmpad)  # ((total_nnz / sp) + pad)
@@ -283,6 +278,12 @@ class DataParallelPPOActor(CoMTActorMixin, BasePPOActor):
                             entropy_rmpad = torch.utils.checkpoint.checkpoint(
                                 self.compute_entropy_from_logits, logits_rmpad
                             )
+                    if guard_spec is not None:   # [CoMT] comt.guard_renorm on the materialized logits
+                        from comt_rl.guard_rules import renorm
+                        rows = guard_spec["rows"]
+                        log_probs, entropy_rmpad = renorm(log_probs, entropy_rmpad, rows, logits_rmpad[rows][:, guard_spec["U"]],
+                                                          logits_rmpad[rows, input_ids_rmpad_rolled[rows]],
+                                                          guard_spec["member"], guard_spec["only"])
 
                 # gather log_prob if sp > 1
                 if self.use_ulysses_sp:

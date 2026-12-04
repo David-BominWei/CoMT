@@ -1,7 +1,8 @@
 """CPU-only checks of comt.guard_renorm: python -m unittest discover -s tests -p test_guard_renorm.py (needs torch).
 
 1. comt_rl.guard_rules replays the rollout guard (comt_rl.guard_v94, run here with vLLM and the tokenizer stubbed) exactly.
-2. renorm_log_probs equals log_softmax over the guard-masked logits, gradients included.
+2. renorm equals log_softmax / entropy over the guard-masked logits, gradients included.
+3. GuardRules refuses the random multi-image nudge, which it cannot replay.
 """
 import os
 import random
@@ -84,7 +85,7 @@ class GuardReplay(unittest.TestCase):
 
 class Renorm(unittest.TestCase):
     def test_matches_masked_log_softmax(self):
-        from comt_rl.guard_rules import renorm_log_probs
+        from comt_rl.guard_rules import renorm
         torch.manual_seed(0)
         nnz, T = 50, 0.7
         U = torch.tensor(sorted(torch.randperm(V)[:20].tolist()))
@@ -103,25 +104,39 @@ class Renorm(unittest.TestCase):
                 free = [v for v in range(V) if v not in set(U[member[r]].tolist())]
                 labels[rows[r]] = free[r]
 
+        def entropy(z):
+            p = torch.softmax(z, -1)
+            return -(p * torch.log_softmax(z, -1)).nan_to_num(0.0).sum(-1)
+
         def ours(lg):
             z = lg / T
             lp = torch.log_softmax(z, -1).gather(1, labels[:, None]).squeeze(1)
-            return renorm_log_probs(lp, rows, z[rows][:, U], z[rows, labels[rows]], member, only)
+            return renorm(lp, entropy(z), rows, z[rows][:, U], z[rows, labels[rows]], member, only)
 
         def brute(lg):
             z = (lg / T).clone()
             for r in range(len(rows)):
                 m = torch.zeros(V, dtype=torch.bool)
                 m[U[member[r]]] = True
-                z[rows[r]] = z[rows[r]].masked_fill(~m if only[r] else m, -float("inf"))
-            return torch.log_softmax(z, -1).gather(1, labels[:, None]).squeeze(1)
+                z[rows[r]] = z[rows[r]].masked_fill(~m if only[r] else m, -1e9)
+            return torch.log_softmax(z, -1).gather(1, labels[:, None]).squeeze(1), entropy(z)
 
-        a, b = ours(logits), brute(logits)
-        w = torch.randn(nnz)
-        ga, = torch.autograd.grad((a * w).sum(), logits)
-        gb, = torch.autograd.grad((b * w).sum(), logits)
+        (a, ha), (b, hb) = ours(logits), brute(logits)
+        w, v = torch.randn(nnz), torch.randn(nnz)
+        ga, = torch.autograd.grad((a * w + ha * v).sum(), logits)
+        gb, = torch.autograd.grad((b * w + hb * v).sum(), logits)
         self.assertLess(float((a - b).abs().max()), 1e-4)
+        self.assertLess(float((ha - hb).abs().max()), 1e-4)
         self.assertLess(float((ga - gb).abs().max()), 1e-4)
+
+    def test_nudge_refused(self):
+        from comt_rl.guard_rules import GuardRules
+        os.environ["COMT_MI_NUDGE_P"] = "0.3"
+        try:
+            with self.assertRaises(RuntimeError):
+                GuardRules(Tok())
+        finally:
+            os.environ["COMT_MI_NUDGE_P"] = "0"
 
 
 if __name__ == "__main__":

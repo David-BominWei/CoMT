@@ -29,8 +29,10 @@ The span guard (`comt_rl.guard_v94`) constrains rollout sampling: span interiors
 `<|sam_end|>` or `<|sam_empty|>`, and some tokens are banned outside spans (new spans past the cap, `<point>` past its
 budget, EOS right after a span closes). With `comt.guard_renorm` (on in `configs/comt_base.yaml`) the actor replays the
 guard on each sampled response (`comt_rl.guard_rules`) and scores every token under the same constraints, so the old
-and new log probabilities, and the GSPO ratio, refer to the distribution the rollout actually sampled from. Forced
-tokens get log probability 0 and stay out of the loss (`comt.mask_forced_tokens`).
+and new log probabilities, the GSPO ratio and the logged entropy refer to the distribution the rollout actually
+sampled from. Forced tokens get log probability 0 and stay out of the loss (`comt.mask_forced_tokens`). The optional
+multi-image nudge (`COMT_MI_NUDGE_P > 0`) adds a random logit bias that cannot be replayed, so it is refused while
+`comt.guard_renorm` is on.
 
 ## On-policy distillation
 

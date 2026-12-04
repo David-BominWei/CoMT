@@ -69,7 +69,7 @@ class CoMTActorMixin:
     # ---- comt.guard_renorm -----------------------------------------------------------------------------------------
     # The rollout guard samples from a constrained distribution (comt_rl.guard_rules). With comt.guard_renorm the actor
     # scores the sampled tokens under the same constraints, so old and new log probs (and the GSPO ratio) refer to the
-    # distribution the tokens were actually drawn from. Entropy is still that of the unconstrained distribution.
+    # distribution the tokens were actually drawn from. The entropy is that of the constrained distribution too.
     def _comt_guard_spec(self, micro_batch, indices, seqlen):
         """-> {rows, member, only, U} for the rmpad positions that predict response tokens, or None when off."""
         if not getattr(self, "_comt_guard_renorm", False):

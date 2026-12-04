@@ -111,11 +111,13 @@ class CoMTTrainerMixin:
         (the gdino PRESENCE floor, paid by the judge, does not); depth and local also need a natural-image domain. Returns metrics."""
         try:
             cg = self.config.reward_model.get("reward_kwargs", {}).get("comt_grounding", None)
-            if cg is None or not cg.get("enable", False) or "comt_q_gdino" not in batch.batch:
+            if cg is None or not cg.get("enable", False):
                 return {}
             nt = batch.non_tensor_batch
-            if any(k not in nt for k in ("g_gdino", "g_gdepth", "s_local", "accuracy", "format", "ability")):
-                return {}
+            missing = [k for k in ("comt_q_gdino",) if k not in batch.batch] + \
+                      [k for k in ("g_gdino", "g_gdepth", "s_local", "accuracy", "format", "ability") if k not in nt]
+            if missing:
+                raise KeyError(f"missing {missing} (the actor ships comt_q_* with COMT_AUX=1)")
             from comt_rl.grounding_v2 import LAM_D, LAM_G, LAM_L, MATH_LIKE_DOMAINS, Q_D, Q_G, RHO_MIN
             lam_g, lam_d, rho = float(cg.get("lam_g", LAM_G)), float(cg.get("lam_d", LAM_D)), float(cg.get("rho_min", RHO_MIN))
             lam_l = float(cg.get("lam_l", LAM_L))
@@ -168,9 +170,8 @@ class CoMTTrainerMixin:
                     out[f"comt/q_{name}_mean"] = float(q[ok].mean())
                     out[f"comt/q_{name}_full_frac"] = float((q[ok] >= hi).float().mean())
             return out
-        except Exception as exc:   # never let the top-up kill a step
-            print(f"[comt_quality_topup] skipped: {exc}")
-            return {}
+        except Exception as exc:   # skipping it would silently drop the quality part of the grounding reward
+            raise RuntimeError(f"[comt_quality_topup] failed: {exc}") from exc
 
     def _comt_struct_ids(self):
         """[CoMT] ids whose per-response counts describe the visual-token structure: the three start tokens, <|sam_empty|>, <point>."""
@@ -324,8 +325,10 @@ class CoMTTrainerMixin:
         try:
             comt_cfg = self.config.get("comt", {})
             s = float(comt_cfg.get("uniform_adv_scale", 0.0) or 0.0)
-            if s <= 0 or "advantages" not in batch.batch or "accuracy" not in batch.non_tensor_batch:
+            if s <= 0:
                 return {}
+            if "advantages" not in batch.batch or "accuracy" not in batch.non_tensor_batch:
+                raise KeyError("needs advantages and accuracy in the batch")
             min_spread = float(comt_cfg.get("uniform_min_spread", 0.02) or 0.0)
             clip = float(comt_cfg.get("uniform_adv_clip", 1.0) or 1.0)
             acc = np.asarray(batch.non_tensor_batch["accuracy"], dtype=np.float64)
@@ -353,9 +356,8 @@ class CoMTTrainerMixin:
             return {"comt/uniform_groups": float(n_uni), "comt/uniform_zeroed": float(n_zero), "comt/uniform_scaled": float(n_scaled),
                     "comt/uniform_adv_absmean": float(np.mean(absvals)) if absvals else 0.0,
                     "comt/uniform_frac": float(n_uni) / max(1.0, float(len(groups)))}
-        except Exception as exc:   # never let the rescale kill a step
-            print(f"[comt_uniform_group_advantage] skipped: {exc}")
-            return {}
+        except Exception as exc:   # skipping it would silently change the advantages
+            raise RuntimeError(f"[comt_uniform_group_advantage] failed: {exc}") from exc
 
     def _comt_std_floor_advantage(self, batch):
         """Mixed-accuracy groups with a tiny reward std. The judge's partial credit can make a mixed group "all nearly
@@ -367,8 +369,10 @@ class CoMTTrainerMixin:
         try:
             comt_cfg = self.config.get("comt", {})
             f = float(comt_cfg.get("adv_std_floor", 0.0) or 0.0)
-            if f <= 0 or "advantages" not in batch.batch or "accuracy" not in batch.non_tensor_batch:
+            if f <= 0:
                 return {}
+            if "advantages" not in batch.batch or "accuracy" not in batch.non_tensor_batch:
+                raise KeyError("needs advantages and accuracy in the batch")
             acc = np.asarray(batch.non_tensor_batch["accuracy"], dtype=np.float64)
             r = batch.batch["token_level_rewards"].sum(dim=-1).float().cpu().numpy()
             adv = batch.batch["advantages"]
@@ -395,9 +399,8 @@ class CoMTTrainerMixin:
             return {"comt/stdfloor_groups": float(n_floored), "comt/stdfloor_frac": float(n_floored) / max(1.0, float(n_mixed)),
                     "comt/stdfloor_adv_before": float(np.mean(before)) if before else 0.0,
                     "comt/stdfloor_adv_after": float(np.mean(after)) if after else 0.0}
-        except Exception as exc:   # never let the rescale kill a step
-            print(f"[comt_std_floor_advantage] skipped: {exc}")
-            return {}
+        except Exception as exc:   # skipping it would silently change the advantages
+            raise RuntimeError(f"[comt_std_floor_advantage] failed: {exc}") from exc
 
     def _comt_svc_guard(self, batch, metrics):
         """[CoMT] grounding-service completeness guard, right before the advantages. The judge records
@@ -431,8 +434,11 @@ class CoMTTrainerMixin:
         try:
             comt_cfg = self.config.get("comt", {})
             lam = float(comt_cfg.get("tok_adv_coef", 0.0) or 0.0)
-            if lam <= 0 or "comt_q_tok" not in batch.batch or "advantages" not in batch.batch:
+            if lam <= 0:
                 return {}   # (tok_junk_pen needs tok_adv_coef > 0 too, since the actor pass only ships comt_q_tok with COMT_TOK_ADV=1)
+            missing = [k for k in ("comt_q_tok", "comt_q_tok_type", "advantages") if k not in batch.batch]
+            if missing:
+                raise KeyError(f"missing {missing} (the actor ships comt_q_tok with COMT_TOK_ADV=1)")
             standardize = bool(comt_cfg.get("tok_adv_standardize", True)); clip = float(comt_cfg.get("tok_adv_clip", 1.0) or 1.0)
             split = bool(comt_cfg.get("sam_split", False))   # SAM split: no SAM z-credit / junk floor; <|sam_start|> gets alpha*A_task + beta*A_use below
             from comt_rl.grounding_v2 import MATH_LIKE_DOMAINS
@@ -569,9 +575,8 @@ class CoMTTrainerMixin:
             stats["comt/tokadv_n"] = float((add != 0).sum()); stats["comt/tokadv_abs_mean"] = float(add[add != 0].abs().mean()) if stats["comt/tokadv_n"] > 0 else 0.0
             stats["comt/tokadv_standardized"] = float(standardize)
             return stats
-        except Exception as exc:   # never let the credit kill a step
-            print(f"[comt_token_advantage] skipped: {exc}")
-            return {}
+        except Exception as exc:   # skipping it would silently drop the token-level credit
+            raise RuntimeError(f"[comt_token_advantage] failed: {exc}") from exc
 
     def _comt_forced_ids(self, device):
         """Response tokens the span guard forces (excluded from the policy-gradient loss): every pad, the gdino/gdepth/dino
