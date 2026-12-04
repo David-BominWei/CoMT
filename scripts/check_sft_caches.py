@@ -18,6 +18,8 @@ import os
 import sys
 import zipfile
 
+import numpy as np
+
 
 def key(rel):
     return hashlib.md5(rel.encode()).hexdigest()[:16]
@@ -33,11 +35,22 @@ def problem(path, arrays):
         try:
             with zipfile.ZipFile(path) as z:
                 names = {n[:-4] for n in z.namelist() if n.endswith(".npy")}
-        except (zipfile.BadZipFile, OSError):
-            return "unreadable"
-        lost = [a for a in arrays if a not in names]
-        if lost:
-            return "no " + ", ".join(lost)
+                lost = [a for a in arrays if a not in names]
+                if lost:
+                    return "no " + ", ".join(lost)
+                # Reading members checks decompression and CRC, not just the ZIP directory.
+                damaged = z.testzip()
+                if damaged:
+                    return "damaged member " + damaged
+            with np.load(path, allow_pickle=False) as data:
+                for name in arrays or sorted(names):
+                    # np.load is lazy: indexing forces the array payload to be decoded.
+                    value = data[name]
+                    if not isinstance(value, np.ndarray):
+                        return "invalid numpy array " + name
+                    del value
+        except (zipfile.BadZipFile, OSError, ValueError, EOFError, RuntimeError) as exc:
+            return "unreadable: " + str(exc)
     return None
 
 
@@ -89,3 +102,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

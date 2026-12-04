@@ -52,7 +52,21 @@ images/
 The prompts come from [Vero-600k](https://huggingface.co/datasets/zlab-princeton/Vero-600k). Rows whose answers need an
 LLM judge are left out. Image paths in the jsonl files are relative to `COMT_DATA_DIR`.
 
+The v2 reconstruction treats `extra_info.multi_image` as the marker for rows added by CoMT, **not** as a test of
+how many images a row contains. It leaves the existing selection unchanged. To verify this provenance against the
+original teacher training files, supply their directory:
+
+```bash
+python scripts/prepare_data.py rl data/rl --verify-v2-from /absolute/path/to/original_rl
+```
+
+The directory must contain `vero_subset_nojudge_v2_train.verl.jsonl` and
+`vero_subset_nojudge_v2_val_small.verl.jsonl`. Before writing each split, the script compares its ID multiset
+(including duplicate counts) with the original and stops on a mismatch. This verifies sample membership, not
+prompt/image content or sampling weights. Without the original files this correspondence remains unverified.
+
 The RL grounding reward extracts noun phrases from each rollout with gpt-4o-mini. Set `OPENAI_API_KEY`, or point
 `COMT_ENV_FILE` at a `.env` file that holds it.
 
 Next: [train](Train.md).
+

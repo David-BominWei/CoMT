@@ -71,7 +71,28 @@ def prepare_sft(out, repo):
     print(f"{out}: {len(rows)} rows, {len(written)} images, {n} global gists")
 
 
-def prepare_rl(out, repo):
+def verify_v2_ids(records, reference_path):
+    """Compare against an original v2 JSONL; multi_image is a provenance flag, not an image count."""
+    from collections import Counter
+
+    with open(reference_path, encoding="utf-8") as f:
+        original = [json.loads(line) for line in f if line.strip()]
+    def counts(rows):
+        # Preserve ID types and multiplicities; duplicate IDs must not disappear in a set comparison.
+        return Counter(json.dumps(row["id"], sort_keys=True) for row in rows)
+    actual, expected = counts(records), counts(original)
+    if actual != expected:
+        missing, extra = expected - actual, actual - expected
+        raise ValueError(
+            f"v2 ID mismatch against {reference_path}: "
+            f"{sum(missing.values())} missing, {sum(extra.values())} extra; "
+            f"examples missing={list(missing)[:5]}, extra={list(extra)[:5]}. "
+            "Check the provenance of extra_info.multi_image before using this teacher data."
+        )
+    print(f"v2 IDs verified against {reference_path}: {len(records)} rows")
+
+
+def prepare_rl(out, repo, verify_v2_from=None):
     for split, name in (("train", "train"), ("val", "val_small")):
         ds = raw_images(load_dataset(repo, "rl", split=split))
         v3, v2 = [], []
@@ -89,6 +110,9 @@ def prepare_rl(out, repo):
             v3.append(rec)
             if not e.get("multi_image"):   # rows CoMT added to v3mi
                 v2.append(rec)
+        if verify_v2_from:
+            reference = os.path.join(verify_v2_from, f"vero_subset_nojudge_v2_{name}.verl.jsonl")
+            verify_v2_ids(v2, reference)
         for tag, recs in (("v3mi", v3), ("v2", v2)):
             with open(os.path.join(out, f"vero_subset_nojudge_{tag}_{name}.verl.jsonl"), "w") as f:
                 for rec in recs:
@@ -101,10 +125,18 @@ def main():
     ap.add_argument("part", choices=["sft", "rl"])
     ap.add_argument("out")
     ap.add_argument("--repo", default=REPO, help="dataset repo id or a local path with the same configs")
+    ap.add_argument("--verify-v2-from", metavar="ORIGINAL_RL_DIR",
+                    help="RL only: require generated v2 train/validation ID multisets to match the original v2 JSONL files")
     a = ap.parse_args()
+    if a.verify_v2_from and a.part != "rl":
+        ap.error("--verify-v2-from is only supported for rl")
     os.makedirs(a.out, exist_ok=True)
-    (prepare_sft if a.part == "sft" else prepare_rl)(a.out, a.repo)
+    if a.part == "sft":
+        prepare_sft(a.out, a.repo)
+    else:
+        prepare_rl(a.out, a.repo, a.verify_v2_from)
 
 
 if __name__ == "__main__":
     main()
+
