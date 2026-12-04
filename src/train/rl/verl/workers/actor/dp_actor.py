@@ -588,7 +588,7 @@ class DataParallelPPOActor(CoMTActorMixin, BasePPOActor):
 
                 self.actor_optimizer.zero_grad()
 
-                for mb_idx, micro_batch in enumerate(micro_batches):
+                for micro_batch in micro_batches:
                     micro_batch = micro_batch.to(get_device_id())
                     micro_batch_metrics = {}
                     model_inputs = {**micro_batch.batch, **micro_batch.non_tensor_batch}
@@ -682,48 +682,17 @@ class DataParallelPPOActor(CoMTActorMixin, BasePPOActor):
                             list(model_inputs["comt_target_path"]), list(model_inputs["comt_mask_path"]),
                             list(model_inputs["comt_image"]), scale=loss_scale_factor,
                         )
-                        loss_pol = loss
                         loss = loss + aux   # surrogate: carries the (already scaled) head-loss gradient into the LLM
                         # [v2.20] connectivity evidence for the backbone-coupled terms: the surrogate requires grad only if the hooked hidden
                         # states are in the autograd graph of this forward (then its backward reaches the backbone parameters)
                         aux_metrics["comt/aux_connected"] = float(bool(aux.requires_grad)); aux_metrics["comt/aux_abs"] = float(aux.detach().abs())
                         micro_batch_metrics.update(aux_metrics)
                         self._comt_hidden = None
-                        # [v2.21, 2026-11-04] PARAMETER-level gradient probe (COMT_PGRAD_PROBE=1, default off; untested on a live run until the
-                        # next launch): on the first micro-batch of every mini-batch (p.grad is zero there, so nothing has to be saved), two extra
-                        # backward passes give |g_policy| and |g_aux| over the sharded parameters (the same clip_grad_norm_ collective the
-                        # optimizer uses, max_norm=inf); the real combined backward below then gives |g_policy + g_aux|, hence the cosine.
-                        # Reported separately from the hidden-state probe (comt/hgrad_*): comt/pgrad_policy_norm, comt/pgrad_aux_norm,
-                        # comt/pgrad_ratio, comt/pgrad_cos. Costs two backward passes on one micro-batch per mini-batch.
-                        if os.environ.get("COMT_PGRAD_PROBE", "0") == "1" and mb_idx == 0 and aux.requires_grad:
-                            try:
-                                loss_pol.backward(retain_graph=True)
-                                g_pol = float(self._comt_total_grad_norm())
-                                self.actor_optimizer.zero_grad()
-                                aux.backward(retain_graph=True)
-                                g_aux = float(self._comt_total_grad_norm())
-                                self.actor_optimizer.zero_grad()
-                                self._comt_pgrad = (g_pol, g_aux)
-                                micro_batch_metrics["comt/pgrad_policy_norm"] = g_pol
-                                micro_batch_metrics["comt/pgrad_aux_norm"] = g_aux
-                                micro_batch_metrics["comt/pgrad_ratio"] = g_aux / max(g_pol, 1e-12)
-                            except Exception as exc:
-                                self._comt_pgrad = None
-                                self.actor_optimizer.zero_grad()
-                                print(f"[comt] pgrad probe skipped: {exc}", flush=True)
                     # loss.backward()
                     if self.scaler is not None:
                         self.scaler.scale(loss).backward()
                     else:
                         loss.backward()
-                    if getattr(self, "_comt_pgrad", None) is not None:   # [v2.21] first micro-batch of the mini-batch: |g_pol + g_aux| -> cosine
-                        try:
-                            g_pol, g_aux = self._comt_pgrad; g_sum = float(self._comt_total_grad_norm())
-                            micro_batch_metrics["comt/pgrad_sum_norm"] = g_sum
-                            micro_batch_metrics["comt/pgrad_cos"] = (g_sum ** 2 - g_pol ** 2 - g_aux ** 2) / max(2.0 * g_pol * g_aux, 1e-12)
-                        except Exception as exc:
-                            print(f"[comt] pgrad cosine skipped: {exc}", flush=True)
-                        self._comt_pgrad = None
 
                     micro_batch_metrics.update(
                         {

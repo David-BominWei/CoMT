@@ -26,7 +26,7 @@ The CoMT-specific methods are no longer inside verl. They were moved, unchanged,
 | verl class | mixin | methods |
 |---|---|---|
 | `verl.trainer.ppo.ray_trainer.RayPPOTrainer` | `comt_rl.trainer_mixin.CoMTTrainerMixin` | 13 `_comt_*` methods: OPD mask, token-level advantage, quality top-up, span / reward metrics, forced-token ids, ... |
-| `verl.workers.actor.dp_actor.DataParallelPPOActor` | `comt_rl.actor_mixin.CoMTActorMixin` | `_comt_aux_init`, `_comt_norm_module`, `_comt_total_grad_norm`, `comt_save_heads` / `comt_load_heads`, `_comt_guard_spec` |
+| `verl.workers.actor.dp_actor.DataParallelPPOActor` | `comt_rl.actor_mixin.CoMTActorMixin` | `_comt_aux_init`, `_comt_norm_module`, `comt_save_heads` / `comt_load_heads`, `_comt_guard_spec` |
 | `verl.workers.reward_manager.vero_vllm_judge.VeroVLLMJudgeRewardManager` | `comt_rl.judge_mixin.CoMTJudgeMixin` | `_apply_comt_grounding`, `_comt_post`, `_comt_wait_healthy` |
 
 What stays in verl, by file (lines added / removed against upstream):
@@ -35,7 +35,7 @@ What stays in verl, by file (lines added / removed against upstream):
 |---|---|---|---|
 | `trainer/ppo/ray_trainer.py` | +202 / -24 | recipe | DAPO-style dynamic sampling (`algorithm.filter_groups`), group-spread metrics, fp32 entropy sum, rollout dump fix |
 | | | CoMT hook | one-line calls into the mixin; forced-token mask; two-phase reward (grounding only for the kept groups); `comt.guard_renorm` flag to the actor |
-| `workers/actor/dp_actor.py` | +158 / -19 | CoMT hook | hidden-state capture for the heads, head-loss step, decode-and-verify quality pass, OPD token mask and coefficient schedule, guard-renormalised log probs |
+| `workers/actor/dp_actor.py` | +140 / -19 | CoMT hook | hidden-state capture for the heads, head-loss step, decode-and-verify quality pass, OPD token mask and coefficient schedule, guard-renormalised log probs |
 | | | recipe | non-finite gradient counter and loss-scale logging, fp32 entropy loss |
 | `workers/reward_manager/vero_vllm_judge.py` | +118 / -5 | recipe | `length_penalty_cfg` (R_task = 0.8c + 0.3f - ell_d(L)), `truncation_penalty`, overlong-buffer logging by index |
 | | | CoMT hook | span tokens stripped before Vero scoring, span-after-`</think>` format rule, call into `_apply_comt_grounding` |
@@ -56,8 +56,10 @@ code and the `vero_teacher` config.
 
 ## Equivalence with the code that trained the paper models
 
-- The 19 moved methods are AST-identical to the originals, and the rest of each class is unchanged (checked by an AST
-  comparison at the time of the move).
+- The moved methods are AST-identical to the originals, and the rest of each class is unchanged (checked by an AST
+  comparison at the time of the move). Removed afterwards: a parameter-gradient debug probe in `dp_actor.py`
+  (`COMT_PGRAD_PROBE`, off in every run) with its helper `_comt_total_grad_norm`, and the first span guard
+  (`comt_rl/guard.py`, not imported; rollouts use `comt_rl.guard_v94`).
 - Only these lines changed in the moved code and in `comt_rl/`: imports through the installed packages instead of
   `sys.path` inserts, and paths from environment variables instead of host paths
   (`COMT_TEACHERS_DIR`, `COMT_HEADS_DIR`, `OPENAI_API_KEY` / `COMT_ENV_FILE`). `load_heads` now comes from `comt_model.heads`.

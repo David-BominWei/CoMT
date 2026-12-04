@@ -7,9 +7,7 @@ COMT_AUX=1.
 import os
 
 import torch
-from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
-from verl.utils.fsdp_utils import FSDPModule, fsdp2_clip_grad_norm_
 
 
 class CoMTActorMixin:
@@ -115,12 +113,3 @@ class CoMTActorMixin:
                                "(rollout guard settings differ from the actor's environment?)")
         dev = indices.device
         return {"rows": rows.to(dev), "member": member.to(dev), "only": only.to(dev), "U": U.to(dev)}
-
-    def _comt_total_grad_norm(self):
-        """total gradient norm over the (sharded) parameters without clipping: the optimizer's own collective with max_norm=inf."""
-        inf = float("inf")
-        if isinstance(self.actor_module, FSDP):
-            return self.actor_module.clip_grad_norm_(max_norm=inf)
-        if isinstance(self.actor_module, FSDPModule):
-            return fsdp2_clip_grad_norm_(self.actor_module.parameters(), max_norm=inf)
-        return torch.nn.utils.clip_grad_norm_(self.actor_module.parameters(), max_norm=inf)
