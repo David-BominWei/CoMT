@@ -66,14 +66,14 @@ class Item(BaseModel):
     text: str
     image: str
     question: str = ""
-    images: list[str] = []   # v2.7: all images of the prompt (falls back to [image]); spans are grounded against each
+    images: list[str] = []   # all images of the prompt (falls back to [image]); spans are grounded against each
 
 
 class Req(BaseModel):
     items: list[Item]
     targets: bool = False
     version: int = 1      # 2: grounding-quality reward features (comt_rl.grounding_v2)
-    v24: bool = False     # version 2 only: v2.4 extraction (pointer markers, count targets) + count-aware coverage
+    v24: bool = False     # version 2 only: extraction (pointer markers, count targets) + count-aware coverage
 
 
 HEAL_MIB = int(os.environ.get("GROUND_HEAL_MIB", "3072"))   # restart threshold on the server's own GPU memory after offload
@@ -87,7 +87,7 @@ _ABS_RE = re.compile(r"(?:search(?:ing|ed)?\s+(?:the\s+\w+\s+)?for|look(?:ing|ed
 
 
 def absence_phrase(text, k):
-    """v2.8: the object an <|sam_empty|> span claims absent when the extractor named none: the noun phrase the sentence
+    """the object an <|sam_empty|> span claims absent when the extractor named none: the noun phrase the sentence
     before the span is searching for ('Searching for a horse, I find <empty>' -> 'horse'). None if nothing matches."""
     from .phrases import SPAN_RE as _SR
     starts = [m.start() for m in _SR["sam"].finditer(text)]
@@ -101,7 +101,7 @@ def absence_phrase(text, k):
 
 
 def span_image_cues(text, n):
-    """v2.7: per SAM span, the image the surrounding text names ('in the second image', 'Image 2'), 0-based, or None.
+    """per SAM span, the image the surrounding text names ('in the second image', 'Image 2'), 0-based, or None.
     Looks at the text before the span (up to 160 chars back, not crossing the previous span)."""
     cues = []
     from .phrases import SPAN_RE as _SR
@@ -116,11 +116,10 @@ def span_image_cues(text, n):
 
 
 def span_image_cues_cf(text, n, n_img):
-    """v2.12: per SAM span (cue, near). cue = the 0-based image the text binds the span to, or None. near = True when the cue
+    """per SAM span (cue, near). cue = the 0-based image the text binds the span to, or None. near = True when the cue
     is in the legacy window (span_image_cues: <= 160 chars back, not crossing the previous span) -> a strict claim about that
     image; near = False when inherited from the LAST image named anywhere before the span (e.g. the "Image 2 at a glance:"
-    lead-in of a per-image narration, which the legacy window saw for the first span after it only: 1% of the 2-image spans
-    at steps 281-300 carried a near cue)."""
+    lead-in of a per-image narration, which the legacy window sees only for the first span after it)."""
     from .phrases import SPAN_RE as _SR
     starts = [m.start() for m in _SR["sam"].finditer(text)]
     near = span_image_cues(text, n)
@@ -136,11 +135,11 @@ def span_image_cues_cf(text, n, n_img):
 
 def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=False, noun_fallback=False, mi_assign="legacy",
              teachers=None, client=None, status_log=None):
-    # mi_assign (v2.12, 2026-10-30): "legacy" = every span assigned against every image (v2.7); "bind" = span -> image first
+    # mi_assign: "legacy" = every span assigned against every image; "bind" = span -> image first
     # (near cue strict, inherited cue preferred, else best score), then per-image instance assignment over that image's spans only.
     # noun_fallback (v2 only): when SAM3 finds nothing for a span's phrase ("dark visor"), retry with the plain category
     # the extractor also returns ("visor"); attribute-heavy phrases were the main cause of false "ungrounded" spans
-    # v2.21 (2026-11-04, explicit service status): teachers / extractor client are injectable so the failure-injection tests
+    # teachers / extractor client are injectable so the failure-injection tests
     # drive the whole request path on CPU with fakes that raise OOM / dtype / IO errors.
     if client is None:
         from openai import OpenAI
@@ -180,7 +179,7 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
         return [None] * n
 
     def extract_v2(question, text, v24=False):
-        """-> (targets, spans, extra); extra (v2.4 only): count_targets, pt_new, n_pt"""
+        """-> (targets, spans, extra); extra: count_targets, pt_new, n_pt"""
         if v24:
             prompt, n, n_pt = G2.build_prompt_v24(question, text)
             parse = lambda a: G2.parse_answer_v24(a, n, n_pt)
@@ -191,7 +190,7 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
             return [], [], {}
         for _ in range(4):
             try:
-                # 2026-10-30: 1000 tokens truncated the JSON at >=19 spans -> every phrase None -> every span "ungrounded"
+                # 1000 tokens truncated the JSON at >=19 spans -> every phrase None -> every span "ungrounded"
                 r = client.chat.completions.create(model=model, temperature=0, max_tokens=3000 if v24 else 2000,
                                                    response_format={"type": "json_object"},
                                                    messages=[{"role": "user", "content": prompt}])
@@ -199,19 +198,16 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
             except Exception:
                 continue
         out = parse("")
-        out[2]["extract_failed"] = True     # v2.21: four extractor failures = an explicit item failure (was: silently all spans ungrounded)
+        out[2]["extract_failed"] = True     # four extractor failures = an explicit item failure
         return out
 
     if offload:
         teachers.to("cpu")
 
-    # ---- v2.21: explicit per-image / per-item status, request log, and the offload race fix --------------------------------
-    # Before: a teacher exception on one image was printed and swallowed; every span of every item on that image came back
-    # "ungrounded" (no mask file), which the reward priced as junk or forgave as blind -- indistinguishable from SAM3 finding
-    # nothing. And with --offload, request A's cleanup moved the teachers to the CPU while request B was between images
-    # (122 "Input type (torch.FloatTensor) and weight type (CUDABFloat16Type)" / "mat1 and mat2 must have the same dtype"
-    # failures on 2026-11-04 under concurrent clients). Now: the teachers stay on the GPU while ANY request is in flight
-    # (pending counter), every image failure is classified (oom / dtype / io / other) with its stage (open / sam / targets),
+    # ---- explicit per-image / per-item status and request log ------------------------------------------------------------
+    # A teacher failure must not look like "SAM3 found nothing" (the reward would price it as junk). With --offload the
+    # teachers stay on the GPU while ANY request is in flight (pending counter), so concurrent requests never see them moved
+    # to the CPU. Every image failure is classified (oom / dtype / io / other) with its stage (open / sam / targets),
     # every item carries svc_status ("ok" | "error"), svc_error and svc_components, the response carries a "status" block,
     # and one JSON line per request is appended to <cache>/svc_status.jsonl (svc_id, keys, failed items, failed images).
     # A genuine no-detection result stays status "ok" (its spans ungrounded as before).
@@ -288,7 +284,7 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
             return 0
 
     def _heal_check():
-        """GPU memory still held after offload leaks into the RL job's share (V92d OOM'd twice at validation): log the largest
+        """GPU memory still held after offload leaks into the RL job's share: log the largest
         live CUDA tensors, then exit after the response is sent; ground_server_loop.sh restarts the server with a clean GPU."""
         if not offload or HEAL_MIB <= 0:
             return
@@ -326,7 +322,7 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
         if req.version == 2:
             ext = list(pool.map(lambda it: extract_v2(it.question, it.text, req.v24), req.items))
             phrases = [[sp["phrase"] for sp in e[1]] for e in ext]
-            # v2.8: an absence claim ("I find <empty>, there is no dog") often gets no phrase from the extractor; SAM3 must
+            # an absence claim ("I find <empty>, there is no dog") often gets no phrase from the extractor; SAM3 must
             # still search SOMETHING to confirm or refute it, so fall back to the span's target / category
             from .phrases import sam_empty_flags
             for it, e, ph in zip(req.items, ext, phrases):
@@ -339,10 +335,10 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
         else:
             phrases = list(pool.map(lambda it: extract(it.text), req.items))
             ext = None
-        return _analyze(req, phrases, ext)      # v2.21: the teachers are on the GPU from _enter() until _leave()
+        return _analyze(req, phrases, ext)      # the teachers are on the GPU from _enter() until _leave()
 
     def _analyze(req, phrases, v2ext=None):   # v2ext[i] = (targets, spans[, extra]) for version 2
-        """v2.7 (2026-10-23): an item may carry several images (`images`); every span is grounded against each of them
+        """an item may carry several images (`images`); every span is grounded against each of them
         and keeps the image where its phrase is found with the highest SAM3 confidence (span_image, -1 = nowhere). The
         mask file and the result carry span_image; target_path joins the per-image target files with '|' (image k <->
         k-th gdino / gdepth block). Single-image items behave exactly as before."""
@@ -355,7 +351,7 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
             for k, p in enumerate(paths):
                 by_image.setdefault(p, []).append((i, k))
         cands_ik, tinst_ik, tpath_of, dense_of, low_ik = {}, {}, {}, {}, {}
-        img_err = {}   # v2.21: image path -> {stage, kind, msg} for every image a teacher failed on
+        img_err = {}   # image path -> {stage, kind, msg} for every image a teacher failed on
         from .phrases import sam_empty_flags
         empty_flags = [sam_empty_flags(it.text) for it in items]
         for img_path, pairs in by_image.items():
@@ -385,7 +381,7 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
                                                 for j, p in enumerate(phrases[i])]
                             if v2:
                                 tinst_ik[(i, k)] = {t: [m for m, _ in cands.get(t, [])] for t in v2ext[i][0]}
-                        # v2.8/2.9: every phrase WITHOUT a candidate at the normal confidence gets a LOW-confidence pass (0.3);
+                        # every phrase WITHOUT a candidate at the normal confidence gets a LOW-confidence pass (0.3);
                         # found there = "SAM3 unsure": an object span is neither grounded nor contradicted, an absence claim
                         # neither confirmed nor false. Nothing even at 0.3 = contradicted object claim / confirmed absence.
                         low_ph = sorted({p for i in ids for p in phrases[i] if p and not cands.get(p)})
@@ -402,7 +398,7 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
                         if need:
                             dense_of[img_path] = teachers.depth_dense(img)
                 except Exception as exc:
-                    img_err[img_path] = _img_fail(img_path, stage, exc)   # v2.21: explicit (was: a print, spans silently ungrounded)
+                    img_err[img_path] = _img_fail(img_path, stage, exc)   # recorded as an image failure, not as "nothing found"
                     exc = None
                     gc.collect(); torch.cuda.empty_cache()
         for i, it in enumerate(items):
@@ -433,7 +429,7 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
                 per_img[k] = (mk_, sk_, dk_)
             masks, scores, dup, span_image = [None] * n, [0.0] * n, [False] * n, [-1] * n
             if mi_assign == "bind" and n_img > 1 and v2:
-                # v2.12: (1) span -> image. A near cue names the image and is strict (phrase not found there = ungrounded); an
+                # (1) span -> image. A near cue names the image and is strict (phrase not found there = ungrounded); an
                 # inherited cue is a preference with fallback; no cue = the image where the phrase scores highest. (2) per
                 # image, assign_scored over THAT image's spans only, so image k's instance pool is exhausted by image k's spans
                 # alone. Legacy ran every span against every image: with a per-image narration, image 2's spans had already
@@ -543,7 +539,7 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
                     cov, expect = G2.coverage_v24(feats, masks, tinst_union, ct)
                     results[i].update(cov=cov, pt_new=v2ext[i][2].get("pt_new", 0), count_targets=ct, expect=expect,
                                       pt_refs=v2ext[i][2].get("pt_refs", []))
-        # v2.21: per-item status. An item is "error" when its extractor exhausted its retries or any of its images failed at
+        # per-item status. An item is "error" when its extractor exhausted its retries or any of its images failed at
         # any stage (open / sam / targets); the results above are unchanged (old clients see what they always saw), the
         # new clients (judge svc_strict) re-post the failed items and abort the step when they keep failing.
         failed = []
@@ -581,9 +577,9 @@ if __name__ == "__main__":
     ap.add_argument("--targets", action="store_true", help="also load DINOv2 + DepthAnything for the v80 targets (run B)")
     ap.add_argument("--offload", action="store_true", help="keep the teachers on CPU between requests (GPU shared with RL)")
     ap.add_argument("--noun-fallback", action="store_true", help="v2: retry a span's category when its phrase finds nothing")
-    ap.add_argument("--mi-assign", choices=["legacy", "bind"], default="legacy", help="v2.12: multi-image span assignment (see make_app)")
-    ap.add_argument("--status-log", default=None, help="v2.21: JSONL with one status line per request (default <cache>/svc_status.jsonl)")
+    ap.add_argument("--mi-assign", choices=["legacy", "bind"], default="legacy", help="multi-image span assignment (see make_app)")
+    ap.add_argument("--status-log", default=None, help="JSONL with one status line per request (default <cache>/svc_status.jsonl)")
     a = ap.parse_args()
-    print(f"[ground_server] {time.strftime('%Y-%m-%d %H:%M:%S')} starting pid {os.getpid()} port {a.port} mi_assign={a.mi_assign} offload={a.offload} (v2.21 status)", flush=True)
+    print(f"[ground_server] {time.strftime('%Y-%m-%d %H:%M:%S')} starting pid {os.getpid()} port {a.port} mi_assign={a.mi_assign} offload={a.offload}", flush=True)
     uvicorn.run(make_app(a.cache, targets=a.targets, offload=a.offload, noun_fallback=a.noun_fallback, mi_assign=a.mi_assign, status_log=a.status_log),
                 host="127.0.0.1", port=a.port, log_level="warning")

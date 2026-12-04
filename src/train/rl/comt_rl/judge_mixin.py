@@ -13,7 +13,7 @@ _LOGGER = logging.getLogger("verl.workers.reward_manager.vero_vllm_judge")
 
 class CoMTJudgeMixin:
     def _comt_wait_healthy(self, wait_s):
-        """v2.21: pause until the grounding service answers /health (its restart loop brings it back in ~1-2 min), at most wait_s."""
+        """pause until the grounding service answers /health (its restart loop brings it back in ~1-2 min), at most wait_s."""
         import requests
         url = self.comt["url"].rsplit("/", 1)[0] + "/health"
         t0 = time.time()
@@ -30,14 +30,14 @@ class CoMTJudgeMixin:
             time.sleep(min(15.0, max(1.0, wait_s / 20)))
 
     def _comt_post(self, items, want_targets, version, v24):
-        """v2.21 (2026-11-04): one grounding-service request, with explicit per-item status.
+        """one grounding-service request, with explicit per-item status.
         -> (results: list of per-item dict or None, meta {status, error, attempts, svc_id}); status per item is
            "ok" (service reported ok), "failed" (service reported an infrastructure failure on it, or no answer at all),
            "unknown" (an old service without the status block).
         comt_grounding.svc_strict (default off): a request error pauses until /health answers (svc_wait_s) and re-posts; the
         items the service reports as failed are re-posted alone (svc_retries times); if any item is still failed or without
         status, RuntimeError -> compute_reward raises -> the trainer never reaches the optimizer with an incomplete reward.
-        Off: exactly the old behaviour (one request, a warning on failure, training continues) + the status recorded."""
+        Off: one request, a warning on failure, training continues; the status is still recorded."""
         import requests
         url, strict = self.comt["url"], bool(self.comt.get("svc_strict", False))
         retries, wait_s = int(self.comt.get("svc_retries", 3)), float(self.comt.get("svc_wait_s", 900))
@@ -104,15 +104,15 @@ class CoMTJudgeMixin:
         version = int(self.comt.get("version", 1))   # 2: grounding-quality reward (comt_rl.grounding_v2)
         keys = ["grounding_reward", "n_gdino", "n_gdepth", "n_sam", "n_dino", "n_grounded", "n_dup", "n_ungrounded"]
         if version == 2:
-            from comt_rl.grounding_v2 import reward_v2, LAM_E as LAM_E_DEFAULT, blind_source_ok   # v2.17
+            from comt_rl.grounding_v2 import reward_v2, LAM_E as LAM_E_DEFAULT, blind_source_ok
             keys += ["g_quality", "g_explore", "g_loc", "g_tgt", "g_rel", "g_red", "g_target_frac", "g_mean_area", "n_extra_global", "n_rel", "n_point", "n_pt_new", "g_cov",
                      "n_empty", "n_empty_ok", "n_empty_bad",   # v94: <|sam_empty|> absence claims
-                     "g_gdino", "g_gdepth", "r_gdino", "r_depth", "r_local", "r_pen",   # v2.5 groups + presence (trainer top-up)
-                     "s_local", "n_junk", "n_empty_unc"]   # v2.6 local evidence score (trainer top-up) + junk count; v2.8 uncertain absence claims
-            keys += ["n_img", "n_bound_gdino", "n_bound_gdepth", "n_unbound_global", "n_dup_pen", "n_empty_nophrase"]   # v2.12 binding monitor
-            keys += ["n_zero_contra", "first_miss", "r_abs", "n_blind"]   # v2.13 hallucination rules; v2.14 blind cap
-            keys += ["n_pt_wrong", "n_pt_wrong_priced", "pt_wrong_idx", "tgt_span_idx"]   # v2.19: pointer cap + token-level ordinals (strings)
-            keys += ["use_pos_idx", "use_neg_idx", "n_use_pos", "n_use_neg"]   # v2.20: SAM split local emission signal (strings + counts)
+                     "g_gdino", "g_gdepth", "r_gdino", "r_depth", "r_local", "r_pen",   # groups + presence (trainer top-up)
+                     "s_local", "n_junk", "n_empty_unc"]   # local evidence score (trainer top-up) + junk count; uncertain absence claims
+            keys += ["n_img", "n_bound_gdino", "n_bound_gdepth", "n_unbound_global", "n_dup_pen", "n_empty_nophrase"]   # binding monitor
+            keys += ["n_zero_contra", "first_miss", "r_abs", "n_blind"]   # hallucination rules; blind cap
+            keys += ["n_pt_wrong", "n_pt_wrong_priced", "pt_wrong_idx", "tgt_span_idx"]   # pointer cap + token-level ordinals (strings)
+            keys += ["use_pos_idx", "use_neg_idx", "n_use_pos", "n_use_neg"]   # SAM split local emission signal (strings + counts)
         keys += ["n_forbidden", "forced_stop"]
         # tokens the RL span guard no longer bans (COMT_GUARD_RL=1): sampling them is a format failure with a -1 reward,
         # so the policy gets a real push-down on them instead of an unseen probability drift
@@ -127,7 +127,7 @@ class CoMTJudgeMixin:
         reward_extra_info["comt_mask_path"] = [""] * n
         reward_extra_info["comt_target_path"] = [""] * n      # per-image v80 teacher targets (actor CoMT losses)
         reward_extra_info["comt_image"] = [""] * n
-        reward_extra_info["svc_status"] = ["noreq"] * n      # v2.21: grounding-service status per row (dumped with the rollouts)
+        reward_extra_info["svc_status"] = ["noreq"] * n      # grounding-service status per row (dumped with the rollouts)
         reward_extra_info["svc_attempts"] = [0.0] * n
         reward_extra_info["svc_error"] = [""] * n
         root = self.comt.get("image_root", "")
@@ -141,7 +141,7 @@ class CoMTJudgeMixin:
                 continue
             paths = [p if os.path.isabs(p) else os.path.join(root, p) for p in imgs]
             img = paths[0]
-            reward_extra_info["comt_image"][i] = "|".join(paths)   # v2.7: every image, '|'-joined (actor splits)
+            reward_extra_info["comt_image"][i] = "|".join(paths)   # every image, '|'-joined (actor splits)
             if SPAN_RE["sam"].search(comt_raw[i]) is None and not (want_targets and SPAN_TOK_ANY.search(comt_raw[i])) \
                     and not (v24 and "<point>" in comt_raw[i]):
                 continue
@@ -149,7 +149,7 @@ class CoMTJudgeMixin:
             items.append({"key": uuid.uuid4().hex, "text": comt_raw[i], "image": img, "images": paths, "question": q}); idx.append(i)
         results = {}
         if items:
-            res_list, meta = self._comt_post(items, want_targets, version, v24)   # v2.21 (was: one post, warning on failure)
+            res_list, meta = self._comt_post(items, want_targets, version, v24)
             for j, i in enumerate(idx):
                 reward_extra_info["svc_status"][i] = meta["status"][j]
                 reward_extra_info["svc_attempts"][i] = float(meta["attempts"][j])
@@ -166,7 +166,7 @@ class CoMTJudgeMixin:
             n_forbidden = len(ids_i & self._comt_forbidden_ids)
             # the RL guard ends a repetition loop with a forced <|endoftext|>: score it like a response that hit the cap
             forced_stop = int(resp_ids[i, comt_vlen[i] - 1].item()) == self._comt_stop_id
-            fmt_ok = n_forbidden == 0 and not forced_stop   # v2.11: grounding credit no longer needs f; it needs a clean finish
+            fmt_ok = n_forbidden == 0 and not forced_stop   # grounding credit no longer needs f; it needs a clean finish
             if version == 2:
                 g, info = reward_v2(comt_raw[i], domain, res, fmt_ok, (comt_correct or {}).get(i, False), n_img=n_img,
                                     lam_e=float(self.comt.get("lam_e", LAM_E_DEFAULT)),
@@ -180,23 +180,23 @@ class CoMTJudgeMixin:
                                     lam_empty=float(self.comt.get("lam_empty", 0.0)),
                                     lam_empty_bad=float(self.comt.get("lam_empty_bad", 0.0)),
                                     gt=data[i].non_tensor_batch.get("reward_model", {}).get("ground_truth"),
-                                    bind_global=bool(self.comt.get("bind_global", False)),      # v2.12 opt-in rules (launcher
+                                    bind_global=bool(self.comt.get("bind_global", False)),      # opt-in rules (launcher
                                     dup_free=int(self.comt.get("dup_free", 0)),                 # BIND_GLOBAL / DUP_FREE /
                                     empty_nophrase=bool(self.comt.get("empty_nophrase", False)),  # EMPTY_NOPHRASE)
-                                    zero_gt_contra=bool(self.comt.get("zero_gt_contra", False)),   # v2.13 (ZERO_GT_CONTRA /
+                                    zero_gt_contra=bool(self.comt.get("zero_gt_contra", False)),   # (ZERO_GT_CONTRA /
                                     first_span_miss=int(self.comt.get("first_span_miss", 0)),      # FIRST_SPAN_MISS / LAM_ABS)
                                     lam_abs=float(self.comt.get("lam_abs", 0.0)),
-                                    blind_cap=int(self.comt.get("blind_cap", 0)),                  # v2.14 (BLIND_CAP)
-                                    gdino_per_image=bool(self.comt.get("gdino_per_image", False)),  # v2.15 (GDINO_PER_IMAGE)
-                                    question=str(ei.get("question") or ""),                          # v2.16: zero_gt_contra on plain
+                                    blind_cap=int(self.comt.get("blind_cap", 0)),                  # BLIND_CAP
+                                    gdino_per_image=bool(self.comt.get("gdino_per_image", False)),  # GDINO_PER_IMAGE
+                                    question=str(ei.get("question") or ""),                          # zero_gt_contra on plain
                                     zero_gt_plain_only=bool(self.comt.get("zero_gt_plain_only", False)),   # counts only (ZERO_GT_CONTRA=plain)
-                                    blind_ok=(not bool(self.comt.get("blind_sources", False)))                # v2.17 (BLIND_SOURCES): no blind cap
+                                    blind_ok=(not bool(self.comt.get("blind_sources", False)))                # BLIND_SOURCES: no blind cap
                                              or blind_source_ok(data[i].non_tensor_batch.get("data_source")),  # on rendered/synthetic sources
-                                    pt_junk_cap=int(self.comt.get("pt_junk_cap", 0)),                              # v2.19 (PT_JUNK_CAP /
+                                    pt_junk_cap=int(self.comt.get("pt_junk_cap", 0)),                              # (PT_JUNK_CAP /
                                     blind_any_answer=bool(self.comt.get("blind_any_answer", False)),               # BLIND_ANY)
-                                    sam_split=bool(self.comt.get("sam_split", False)),                            # v2.20 (SAM_SPLIT /
+                                    sam_split=bool(self.comt.get("sam_split", False)),                            # (SAM_SPLIT /
                                     use_cap=int(self.comt.get("use_cap", 3)),                                     # USE_CAP)
-                                    split_keep_global=bool(self.comt.get("split_keep_global", False)),          # v2.22 (SPLIT_KEEP_GLOBAL): SAM quality/coverage back in the global reward
+                                    split_keep_global=bool(self.comt.get("split_keep_global", False)),          # SPLIT_KEEP_GLOBAL: SAM quality/coverage back in the global reward
                                     **{k: float(self.comt[k]) for k in ("lam_g", "rho_min", "lam_l", "lam_j") if k in self.comt})
             else:
                 g, info = reward_from_flags(comt_raw[i], domain, res["grounded"], res["dup"], fmt_ok)

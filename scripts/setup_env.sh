@@ -17,6 +17,7 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 ENV=${1:?comt, sft, rl or eval}; DIR=${2:?venv directory}
+case "$DIR" in /*) ;; *) DIR=$PWD/$DIR ;; esac
 UV=${UV:-uv}
 CU128=(--extra-index-url https://download.pytorch.org/whl/cu128 --index-strategy unsafe-best-match)
 case $ENV in

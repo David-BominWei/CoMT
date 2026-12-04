@@ -18,15 +18,18 @@ algorithm:
 actor_rollout_ref:
   nccl_timeout: 3600
   actor:
+    dtype: bfloat16
     use_kl_loss: true
-    kl_loss_coef: 0.1           # OPD coefficient (the KL reference is the Vero-I teacher, not the start policy)
-    kl_loss_type: low_var_kl
+    kl_loss_coef: 0.1           # OPD coefficient: the KL term is taken against the text-only RL teacher
+    kl_loss_type: low_var_kl    # sampled-token KL surrogate on the student's own rollouts
   ref:
+    dtype: bfloat16
     model:
-      path: "${oc.env:COMT_OPD_TEACHER}"   # Vero-I step 250
+      path: "${oc.env:COMT_OPD_TEACHER}"   # the text-only RL teacher (step 250)
     fsdp_config:
       param_offload: true
   rollout:
+    dtype: bfloat16
     gpu_memory_utilization: 0.5
     engine_kwargs:
       vllm:
@@ -34,7 +37,7 @@ actor_rollout_ref:
 
 reward_model:
   reward_kwargs:
-    comt_grounding:             # reward v2.11 = R_task + R_ground (comt_rl.grounding_v2 via the grounding service)
+    comt_grounding:             # R_answer + R_visual (comt_rl.grounding_v2 via the grounding service)
       enable: true
       url: "http://127.0.0.1:${oc.env:COMT_GROUND_PORT,52099}/analyze"
       image_root: "${oc.env:IMAGE_ROOT}"
@@ -51,11 +54,11 @@ comt:
   mask_forced_tokens: true      # guard-forced tokens are excluded from the policy-gradient loss
   offpolicy_min_prob: 1.0e-6    # monitor only
   uniform_correct_quota: 0.25   # dynamic sampling may keep up to 25% all-correct groups whose span structure differs
-  opd:                          # on-policy distillation to the Vero-I teacher on stem / chart prompts
+  opd:                          # on-policy distillation to the text-only RL teacher on stem / chart prompts
     enable: true
     domains: [stem, chart_ocr]
     start_after_global: true
-    noblock: none               # rows without a global block get no OPD (the v2.2 fix; RL-1 ran "first" for its steps 1-40)
+    noblock: none               # responses without a global block get no OPD term
     exclude_span_sentences: true
     think_only: false
   tok_adv_coef: 0.5             # token-level advantage at span start tokens

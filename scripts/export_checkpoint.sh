@@ -8,5 +8,13 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 export COMT_RL_ROOT=$ROOT/src/train/rl
+# path arguments are given relative to the caller's directory: make them absolute before the cd
+ARGS=(); prev=""
+for a in "$@"; do
+  case "$prev" in
+    --sft-checkpoint|--rl-step|--template|--out|--policy|--heads) case "$a" in /*) ;; *) a=$PWD/$a ;; esac ;;
+  esac
+  ARGS+=("$a"); prev=$a
+done
 cd "$COMT_RL_ROOT"
-python3 -m comt_rl.export_checkpoint "$@"
+python3 -m comt_rl.export_checkpoint ${ARGS[@]+"${ARGS[@]}"}

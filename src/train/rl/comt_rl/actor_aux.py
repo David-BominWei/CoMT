@@ -1,5 +1,5 @@
 """CoMT grounding-head losses inside the verl actor update (run B), reproducing the SFT objectives.
-v94 token set (2026-10-22): 16 distinct <|gdino_pad_k|>, no per-object <dino> span, <|sam_empty|> may close a SAM span.
+CoMT token set: 16 distinct <|gdino_pad_k|>, no per-object <dino> span, <|sam_empty|> may close a SAM span.
 
 Losses on the final post-norm hidden states of the pads of every well-formed span in a sampled response:
   gdino     0.3  the 16 <gdino> pads (unit-RMS) -> gdino_field_decoder -> full DINOv2 field, gc_rc:
@@ -30,42 +30,40 @@ import torch.nn.functional as F
 HEADS_DIR = os.environ.get("COMT_HEADS_DIR", "")   # heads dir of the policy (comt_model.heads.load_heads format); set by the launcher
 
 CHANNELS = ("sam", "gdino", "gdepth")
-# 2026-10-23 (user): the head losses train the decoders ONLY. The backbone gets no gradient from them (its visual-token
+# the head losses train the decoders ONLY. The backbone gets no gradient from them (its visual-token
 # behaviour is shaped by the RL reward, incl. the small decode-quality top-ups); COMT_AUX_BACKBONE=1 restores the old
 # surrogate that carried the head-loss gradient into the LLM hidden states.
 BACKBONE = os.environ.get("COMT_AUX_BACKBONE", "0") == "1"
-# v2.20 (2026-11-03, SAM split): COMT_MASK_BACKBONE=1 couples ONLY the SAM mask BCE+Dice to the backbone hidden states of the
+# SAM split: COMT_MASK_BACKBONE=1 couples ONLY the SAM mask BCE+Dice to the backbone hidden states of the
 # pad tokens (through the frozen SAM3 decoder and the projector, whose parameters this term does not update), weighted
 # COMT_MASK_COEF and normalised as mean over responses with a supervised span of the mean over their grounded, non-duplicate
 # spans; every other head loss stays detached (BACKBONE). Gated by the reference (SAM3 instance), not by the answer.
 MASK_BB = os.environ.get("COMT_MASK_BACKBONE", "0") == "1"
 MASK_COEF = float(os.environ.get("COMT_MASK_COEF", "0.05"))
 WEIGHTS = {"gdino": 0.3, "gdepth": 0.3, "sam": 0.4, "objdep": 0.3, "sam_empty": float(os.environ.get("COMT_AUX_EMPTY_W", "0.1")),
-           "dino_obj": float(os.environ.get("COMT_AUX_DINO_OBJ_W", "0.2"))}   # v2.6: per-object DINO field from the SAM pads (= 0.5 x sam)
+           "dino_obj": float(os.environ.get("COMT_AUX_DINO_OBJ_W", "0.2"))}   # per-object DINO field from the SAM pads (= 0.5 x sam)
 N_PAD = 4
 N_GDINO = int(os.environ.get("COMT_N_GDINO_PADS", "16"))
 MATCH_MIN_IOU = 0.1
-# v2.23 (2026-11-08, mask faithfulness; user: 50% of multi-mask answers draw one object twice, 34% of spans miss their object, and
-# nothing in the reward sees the DECODED masks). The actor's quality pass now gives every grounded, non-duplicate SAM span a verdict
-# from its own decoded mask: "miss" when it overlaps none of the SAM3 instances of its own phrase at >= COMT_DEC_MISS_IOU (empty mask
-# included), "dup" when it overlaps an earlier accepted decoded mask of the same image at >= COMT_DEC_DUP_IOU. Such spans get tok_q = -2
-# at their start token (junk floor in ray_trainer, never exempt), no quality top-up, and are counted per sample (dec_dup / dec_miss /
-# dec_n) for the sequence-level price comt.dec_junk_pen. Both thresholds default 0 = off: byte-identical behaviour.
+# Decoded-mask verdicts: the actor's quality pass gives every grounded, non-duplicate SAM span a verdict from its own
+# decoded mask: "miss" when it overlaps none of the SAM3 instances of its own phrase at >= COMT_DEC_MISS_IOU (empty mask
+# included), "dup" when it overlaps an earlier accepted decoded mask of the same image at >= COMT_DEC_DUP_IOU. Such spans get
+# tok_q = -2 at their start token (junk floor in ray_trainer, never exempt), no quality top-up, and are counted per sample
+# (dec_dup / dec_miss / dec_n) for the sequence-level price comt.dec_junk_pen. Both thresholds default to 0 (off).
 DEC_DUP_IOU = float(os.environ.get("COMT_DEC_DUP_IOU", "0") or 0)
 DEC_MISS_IOU = float(os.environ.get("COMT_DEC_MISS_IOU", "0") or 0)
-# v2.24 (2026-11-10, semantic targets; user: the mask losses trained against SELF-matched targets -- 73% of spans matched to the instance
-# their own decode already overlapped (IoU 0.85-0.94, ~no gradient), misses reached the phrase instance only through the fallback, ~7%
-# got nothing). COMT_MASK_TARGET=phrase: the SAM mask targets (head `sam` loss and the v2.20 backbone mask loss) come from the span's
+# Phrase targets: with the default "decode", the mask losses match each span to the SAM3 instance its own decode overlaps.
+# COMT_MASK_TARGET=phrase: the SAM mask targets (head `sam` loss and the backbone mask loss) come from the span's
 # OWN phrase: one SAM3 instance -> every span of that phrase gets it (misses corrected, repeated references share it); several -> the
 # decoded masks only disambiguate (greedy one-to-one >= MATCH_MIN_IOU), an unmatched span takes the single remaining free instance, and
 # with several (or no) free instances the span is ambiguous: COMT_MASK_AMBIG=skip (default) leaves it unsupervised, =service takes the
-# reward-time instance if free. dino_obj / objdep keep the decoded-mask matching (_match). Default "decode" = byte-identical behaviour.
+# reward-time instance if free. dino_obj / objdep keep the decoded-mask matching (_match).
 MASK_TGT = os.environ.get("COMT_MASK_TARGET", "decode")
 MASK_AMBIG = os.environ.get("COMT_MASK_AMBIG", "skip")
 
 
 def _decoded_verdict(pred, prev, mk, k, dev, miss_thr=DEC_MISS_IOU, dup_thr=DEC_DUP_IOU):
-    """v2.23: 'miss' / 'dup' / None for the decoded mask `pred` (bool [256,256]) of span k. prev: accepted decoded masks of earlier
+    """'miss' / 'dup' / None for the decoded mask `pred` (bool [256,256]) of span k. prev: accepted decoded masks of earlier
     spans in the same image; mk: the service npz (cand_masks / cand_idx). A phrase without SAM3 candidates cannot be judged (None)."""
     p = pred.flatten()
     if miss_thr > 0 and mk is not None and "cand_idx" in mk and "cand_masks" in mk and k < len(mk["cand_idx"]):
@@ -85,7 +83,7 @@ def _decoded_verdict(pred, prev, mk, k, dev, miss_thr=DEC_MISS_IOU, dup_thr=DEC_
 
 
 def phrase_targets(mk, preds, dev, skip=(), ambig=MASK_AMBIG, stats=None, min_iou=MATCH_MIN_IOU):
-    """v2.24: phrase-conditioned, instance-specific SAM targets. mk: service npz (cand_masks [M,256,256], cand_idx [n,MAX_INST] = the
+    """phrase-conditioned, instance-specific SAM targets. mk: service npz (cand_masks [M,256,256], cand_idx [n,MAX_INST] = the
     SAM3 instances (confidence >= 0.5, confidence order) of the k-th span's OWN phrase, valid, dup, masks = reward-time assignment);
     preds: {k: decoded bool mask [256,256] (torch, on dev)} of the spans to place. -> {k: (instance index, decoded IoU with it or None)}.
     Spans are grouped by candidate set (= one phrase in one image): a single instance goes to every span of the group (a miss is
@@ -206,7 +204,7 @@ def _split_targets(aux, field):
 
 
 def _span_images(mk, n):
-    """Per-span image index from a mask file (v2.7 span_image), zeros for older files."""
+    """Per-span image index from a mask file (span_image), zeros for older files."""
     si = mk.get("span_image") if mk is not None else None
     if si is None:
         return [0] * n
@@ -412,7 +410,7 @@ class CoMTAux(nn.Module):
             q.requires_grad_(True)
         self.opt = torch.optim.AdamW(self.params, lr=head_lr, weight_decay=0.0)
         self._cache, self._sam_states = {}, {}
-        # wandb monitor (2026-10-23): every COMT_VIZ_EVERY head updates, rank 0 renders one decode panel into $COMT_AUX_SAVE_DIR/viz
+        # wandb monitor: every COMT_VIZ_EVERY head updates, rank 0 renders one decode panel into $COMT_AUX_SAVE_DIR/viz
         self.updates = 0
         self._viz_every = int(os.environ.get("COMT_VIZ_EVERY", "10") or 0)
         sd = os.environ.get("COMT_AUX_SAVE_DIR", "")
@@ -438,18 +436,18 @@ class CoMTAux(nn.Module):
         `hidden` equals the accumulated one, to be added to the policy loss before its backward, plus metrics."""
         h = self.heads
         hl = hidden.detach().float().requires_grad_(bool(BACKBONE))   # no grad w.r.t. the hidden states unless the backbone is coupled
-        hb = hidden.detach().float().requires_grad_(True) if MASK_BB else None   # v2.20: second copy, mask loss -> backbone only
+        hb = hidden.detach().float().requires_grad_(True) if MASK_BB else None   # second copy, mask loss -> backbone only
         bb_jobs, hb_grad = [], None
         jobs = []                                                      # (kind, closure -> scalar loss)
         match_stats = {"spans": 0, "matched": 0, "iou": 0.0, "changed": 0, "fallback": 0}
-        tgt_stats = {"iou_sum": 0.0, "iou_n": 0, "miss": 0}                      # v2.24 phrase-target coverage (see phrase_targets)
+        tgt_stats = {"iou_sum": 0.0, "iou_n": 0, "miss": 0}                      # phrase-target coverage (see phrase_targets)
         for b in range(len(cu_seqlens) - 1):
             lo, hi = int(cu_seqlens[b]), int(cu_seqlens[b + 1])
             spans = find_spans(ids[lo:hi], self.tok)
             if not any(spans.values()):
                 continue
             rows = lambda pos, lo=lo: [lo + p for p in pos]
-            tgts = _split_targets(self, target_paths[b])          # v2.7: image k <-> k-th target file <-> k-th global block
+            tgts = _split_targets(self, target_paths[b])          # image k <-> k-th target file <-> k-th global block
             Yk = {k: torch.from_numpy(t["field"]).to(self.dev, torch.float32).reshape(-1, t["field"].shape[-1]) for k, t in tgts.items()}
             for j, (_, pos, _) in enumerate(spans["gdino"]):
                 if j in Yk:
@@ -476,8 +474,8 @@ class CoMTAux(nn.Module):
                 masks, ok, od = self._match(sts, span_img, hl, sam_spans, rows, mk, masks, match_stats, skip=empties)
             else:
                 ok = [k for k in range(min(len(sam_spans), len(valid))) if k not in empties and valid[k] and not dup[k]]
-            sam_ok, sam_masks = ok, masks          # spans and targets of the SAM mask losses (head `sam` + v2.20 backbone term)
-            if MASK_TGT == "phrase" and sts and "cand_idx" in mk and len(mk["cand_masks"]):   # v2.24: phrase-conditioned targets
+            sam_ok, sam_masks = ok, masks          # spans and targets of the SAM mask losses (head `sam` + backbone term)
+            if MASK_TGT == "phrase" and sts and "cand_idx" in mk and len(mk["cand_masks"]):   # phrase-conditioned targets
                 with torch.no_grad():
                     preds = {k: self.sam.decode(sts[int(span_img[k])], h.sam_projector(hl[rows(sam_spans[k][1])].mean(0)[None])[0]) > 0
                              for k in range(min(len(sam_spans), len(mk["cand_idx"]))) if k not in empties and int(span_img[k]) in sts}
@@ -491,7 +489,7 @@ class CoMTAux(nn.Module):
             srows = {k: rows(sam_spans[k][1]) for k in sorted(set(ok) | set(sam_ok))}
             if self._viz_due():
                 self._maybe_render(hl, spans, rows, ok, masks, span_img, sts, image_paths[b], tgts, Yk)
-            # v2.6: per-object DINO field from the same 4 SAM pads (the merged local token): masked-field reconstruction
+            # per-object DINO field from the same 4 SAM pads (the merged local token): masked-field reconstruction
             # through dino_field_decoder, weights = the matched instance mask on the field grid of the span's image
             if WEIGHTS["dino_obj"] > 0:
                 for k in ok:
@@ -501,14 +499,14 @@ class CoMTAux(nn.Module):
                     w = _mask_grid(masks[k], int(round(Y.shape[0] ** 0.5)), self.dev)
                     if float(w.sum()) >= 1e-3:
                         jobs.append(("dino_obj", lambda r=srows[k], Y=Y, w=w: gc_rc_loss(h.dino_field_decoder.decoder(_unit_rms(hl[r])[None])[0], Y, w)))
-            # object depth ranking among grounded objects of the SAME image (v2.7: depths are rank-normalised per image)
+            # object depth ranking among grounded objects of the SAME image (depths are rank-normalised per image)
             if od is not None:
                 for img_k in sorted({int(span_img[k]) for k in ok}):
                     okk = [k for k in ok if int(span_img[k]) == img_k]
                     if len(okk) >= 2:
                         jobs.append(("objdep", lambda ok=okk, sr=srows, t=[float(od[k]) for k in okk]: depth_rank_loss(
                             torch.cat([h.object_depth_head(hl[sr[k]].mean(0)[None]).view(1) for k in ok]), t)))
-            # SAM mask through frozen SAM3 (image state of the span's image); v2.24: sam_ok / sam_masks (= ok / masks unless MASK_TGT=phrase)
+            # SAM mask through frozen SAM3 (image state of the span's image); sam_ok / sam_masks (= ok / masks unless MASK_TGT=phrase)
             for k in sam_ok:
                 st = sts.get(int(span_img[k]))
                 if st is None:
@@ -516,7 +514,7 @@ class CoMTAux(nn.Module):
                 gt = torch.from_numpy(np.asarray(sam_masks[k])).float().to(self.dev)
                 jobs.append(("sam", lambda r=srows[k], st=st, gt=gt: mask_bce_dice(
                     self.sam.decode(st, h.sam_projector(hl[r].mean(0)[None])[0]), gt)))
-                if hb is not None:   # v2.20: the same span, graded into the backbone copy of the hidden states
+                if hb is not None:   # the same span, graded into the backbone copy of the hidden states
                     bb_jobs.append((b, lambda r=srows[k], st=st, gt=gt: mask_bce_dice(self.sam.decode(st, h.sam_projector(hb[r].mean(0)[None])[0]), gt)))
         counts = {k: sum(j[0] == k for j in jobs) for k in WEIGHTS}
         sums = {k: 0.0 for k in WEIGHTS}
@@ -527,7 +525,7 @@ class CoMTAux(nn.Module):
                 continue
             (l * (scale * self.coef * WEIGHTS[kind] / counts[kind])).backward()
         metrics = {}
-        if bb_jobs:   # v2.20 backbone mask loss: mean over responses with a supervised span of the mean over their spans; grads w.r.t. hb only
+        if bb_jobs:   # backbone mask loss: mean over responses with a supervised span of the mean over their spans; grads w.r.t. hb only
             per = {}
             for b, _ in bb_jobs:
                 per[b] = per.get(b, 0) + 1
@@ -549,7 +547,7 @@ class CoMTAux(nn.Module):
                 metrics[f"comt/{k}_loss"] = sums[k] / counts[k]
             metrics[f"comt/{k}_n"] = float(counts[k])
         metrics["comt/aux_backbone"] = float(bool(BACKBONE)); metrics["comt/mask_backbone"] = float(bool(MASK_BB))
-        if MASK_TGT == "phrase":   # v2.24: supervised spans (n), corrective misses (decoded IoU < 0.1 with the target), coverage breakdown
+        if MASK_TGT == "phrase":   # supervised spans (n), corrective misses (decoded IoU < 0.1 with the target), coverage breakdown
             for key in ("spans", "nocand", "single", "repeat", "dec", "free", "service", "ambig", "miss"):
                 metrics[f"comt/mask_tgt_{key}"] = float(tgt_stats.get(key, 0))
             n_t = sum(tgt_stats.get(key, 0) for key in ("single", "dec", "free", "service"))
@@ -557,9 +555,9 @@ class CoMTAux(nn.Module):
             if tgt_stats["iou_n"]:
                 metrics["comt/mask_tgt_iou"] = tgt_stats["iou_sum"] / tgt_stats["iou_n"]
         surr = None
-        if hl.grad is not None:                                        # BACKBONE: every head loss reaches the LLM (old behaviour)
+        if hl.grad is not None:                                        # BACKBONE: every head loss reaches the LLM
             surr = (hidden.float() * hl.grad).sum()
-        if hb_grad is not None:                                        # v2.20: the mask loss alone reaches the LLM
+        if hb_grad is not None:                                        # the mask loss alone reaches the LLM
             s2 = (hidden.float() * hb_grad).sum(); surr = s2 if surr is None else surr + s2
         if surr is None:                                               # decoupled (default): heads learn, the LLM loss is untouched
             return hidden.sum() * 0.0, metrics
@@ -567,22 +565,22 @@ class CoMTAux(nn.Module):
 
     @torch.no_grad()
     def quality(self, hidden, ids, cu_seqlens, target_paths, mask_paths=None, image_paths=None, tok_q=False):
-        """Decode-and-verify quality (reward v2.5/v2.6 top-ups), per sample, NaN where not computable:
+        """Decode-and-verify quality (reward top-ups), per sample, NaN where not computable:
           gdino   residual cosine between the DINOv2 field reconstructed from the first gdino block and the teacher field
           gdepth  Pearson r between the 32x32 depth map reconstructed from the first gdepth block and the teacher map
           local   kappa_loc in [0,1]: mean over the SAM spans of 0.5 (kappa_mask + kappa_dino_obj) for object spans
                   (decoded SAM3 mask IoU with the span's instance; mask-weighted residual cosine of the per-object field)
                   and kappa_empty for <|sam_empty|> spans (cosine of the pooled latent to the null latent)
           mask_iou, dino_obj, empty   the raw means behind kappa_loc (logging)
-        v2.7: target files are per image ('|'-joined), block j of a global channel is verified against image j.
+        target files are per image ('|'-joined), block j of a global channel is verified against image j.
         tok_q=True additionally returns tok_packed / tok_type_packed (per-token span quality, see below)."""
         from .grounding_v2 import Q_D, Q_DOBJ, Q_EMPTY, Q_G, Q_MASK
         h = self.heads
         B = len(cu_seqlens) - 1
         out = {k: torch.full((B,), float("nan")) for k in ("gdino", "gdepth", "local", "mask_iou", "dino_obj", "empty")}
-        if DEC_DUP_IOU > 0 or DEC_MISS_IOU > 0:   # v2.23: shipped only when a decoded-mask rule is on
+        if DEC_DUP_IOU > 0 or DEC_MISS_IOU > 0:   # shipped only when a decoded-mask rule is on
             out.update({k: torch.zeros((B,)) for k in ("dec_dup", "dec_miss", "dec_n")})
-        # [tok-adv, 2026-10-24] per-token quality at the START token of every span, packed like `ids` (NaN = none):
+        # [tok-adv] per-token quality at the START token of every span, packed like `ids` (NaN = none):
         #   type 1 SAM span: grounded & not duplicate -> 0.5 + 0.5*kappa_mask (0.5 if the mask IoU is not computable),
         #                    ungrounded or duplicate -> -1 (junk); <|sam_empty|> spans are left NaN
         #   type 2 gdino block j: kappa_g of block j   type 3 gdepth block j: kappa_d of block j
@@ -606,7 +604,7 @@ class CoMTAux(nn.Module):
             if sam_spans:
                 kappas, ious, dobjs, emps = [], [], [], []
                 mk = self._load(mask_paths[b]) if b < len(mask_paths) and mask_paths[b] else None
-                kept, dec = {}, {"dup": 0, "miss": 0, "n": 0}   # v2.23: accepted decoded masks per image; verdict counts
+                kept, dec = {}, {"dup": 0, "miss": 0, "n": 0}   # accepted decoded masks per image; verdict counts
                 span_img = _span_images(mk, len(sam_spans))
                 empties = {k for k, (_, _, e) in enumerate(sam_spans) if e}
                 sts = self._states_for(image_paths[b] if b < len(image_paths) else "", span_img, skip=empties)
@@ -627,7 +625,7 @@ class CoMTAux(nn.Module):
                     st = sts.get(int(span_img[k])); Y = Yk.get(int(span_img[k]))
                     if st is not None:
                         pred = self.sam.decode(st, h.sam_projector(hl[r].mean(0)[None])[0]) > 0
-                        if DEC_DUP_IOU > 0 or DEC_MISS_IOU > 0:   # v2.23: decoded-mask verdict
+                        if DEC_DUP_IOU > 0 or DEC_MISS_IOU > 0:   # decoded-mask verdict
                             dec["n"] += 1
                             v = _decoded_verdict(pred, kept.get(int(span_img[k]), []), mk, k, self.dev)
                             if v is not None:
@@ -658,7 +656,7 @@ class CoMTAux(nn.Module):
                     out["dino_obj"][b] = sum(dobjs) / len(dobjs)
                 if emps:
                     out["empty"][b] = sum(emps) / len(emps)
-                if "dec_n" in out:   # v2.23
+                if "dec_n" in out:
                     out["dec_dup"][b], out["dec_miss"][b], out["dec_n"][b] = float(dec["dup"]), float(dec["miss"]), float(dec["n"])
             # ---- global blocks: block j <-> image j; the sample's value is the mean over the verifiable blocks ----
             vg = []
@@ -720,7 +718,7 @@ class CoMTAux(nn.Module):
 
     def _match(self, sts, span_img, hl, sam_spans, rows, mk, assigned, stats, skip=()):
         """-> masks [n,256,256] (matched instance per span), ok (matched span ids), od (matched instance depths).
-        sts: {image index: SAM3 state}; span_img[k]: the image each span was grounded in (v2.7, 0 for old files).
+        sts: {image index: SAM3 state}; span_img[k]: the image each span was grounded in (0 for files without span_image).
         skip: span indices that get no instance (the <|sam_empty|>-closed spans)."""
         cm, ci = mk["cand_masks"], mk["cand_idx"]
         cd = mk.get("cand_depth")

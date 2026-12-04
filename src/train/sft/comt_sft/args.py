@@ -871,7 +871,7 @@ class CoMTArguments:
         },
     )
     # ------------------------------------------------------------------ #
-    # v0-rl-v80: GRPO/GSPO RL on top of a v80 SFT model (added 2026-09-13).
+    # v0-rl-v80: GRPO/GSPO RL on top of a v80 SFT model .
     # All default OFF -> a run with rl_enable=false is byte-for-byte the SFT trainer.
     # The RL step replaces the supervised text-CE term with a policy-gradient term while
     # REUSING the grounding aux losses (SAM/DINO/depth/pointer) every step via

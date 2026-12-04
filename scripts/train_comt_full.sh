@@ -17,6 +17,7 @@
 # (250 steps), RL-1 ~1 day, RL-2 ~12 h.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+source "$ROOT/scripts/_paths.sh"   # relative paths -> absolute, before any cd
 SFT_ENV=${SFT_ENV:-${COMT_ENV:-}}; RL_ENV=${RL_ENV:-${COMT_ENV:-}}
 : "${SFT_ENV:?set COMT_ENV to the venv of scripts/setup_env.sh comt, or SFT_ENV and RL_ENV to the two venvs of the paper}" "${RL_ENV:?set COMT_ENV or RL_ENV}"
 : "${GPUS:?}" "${MODEL_PATH:?}" "${COMT_TEACHERS_DIR:?}" "${COMT_SFT_DATA:?}" "${COMT_DATA_DIR:?}" "${COMT_OUTPUT_DIR:?}"

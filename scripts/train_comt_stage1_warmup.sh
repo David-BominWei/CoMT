@@ -16,6 +16,7 @@
 # whatever cache sits at that path, so give a new path whenever the data changes.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+source "$ROOT/scripts/_paths.sh"   # relative paths -> absolute, before any cd
 SFT=$ROOT/src/train/sft
 : "${GPUS:?set GPUS, e.g. 0,1,2,3}"
 : "${COMT_SFT_DATA:?set COMT_SFT_DATA to the SFT data directory}"
@@ -59,14 +60,9 @@ export WANDB_PROJECT=${WANDB_PROJECT:-comt-sft} WANDB_MODE=${WANDB_MODE:-offline
 export NCCL_SOCKET_IFNAME=${NCCL_SOCKET_IFNAME:-lo} NCCL_P2P_DISABLE=${NCCL_P2P_DISABLE:-1} TORCH_NCCL_ASYNC_ERROR_HANDLING=1
 
 D=$COMT_SFT_DATA
-# the precomputed caches: a missing or empty one does not stop training, its loss term is just 0, so warn up front
-# (the pure ablation trains no head and reads none of them)
+# every image, mask and teacher cache the CoMT losses read must be present (the pure ablation reads none of them)
 if [ "${COMT_PURE:-0}" != 1 ]; then
-  for c in sam_masks/sam3_1per_mask_depth sam_masks/sam3_1per_mask_dino v95_global_gist v95_depth_field v80_dino_field; do
-    if [ -z "$(ls -A "$D/$c" 2>/dev/null | head -1)" ]; then
-      echo "WARNING: cache $D/$c is missing or empty; its loss term will be 0 (see src/train/sft/README.md)" >&2
-    fi
-  done
+  python3 "$ROOT/scripts/check_sft_caches.py" "$D" "$SFT_DATASET.json"
 fi
 cd "$SFT"
 CUDA_VISIBLE_DEVICES=$GPUS FORCE_TORCHRUN=1 NNODES=1 NODE_RANK=0 NPROC_PER_NODE=$NP \

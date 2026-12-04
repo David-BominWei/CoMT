@@ -1,5 +1,5 @@
 #!/bin/bash
-# Evaluate a CoMT policy with the paper's protocol: 16 benchmarks + MMVP, full datasets (MME-RealWorld: its official
+# Evaluate a CoMT policy with the paper's protocol: 16 benchmarks, full datasets (MME-RealWorld: its official
 # Lite split), native resolution, the span guard at inference, Vero's system prompt, Qwen3-VL sampling
 # (temperature 1.0, top-p 0.95, top-k 20), 16k new tokens; judge gpt-4o-mini.
 #
@@ -12,6 +12,7 @@
 # Scores: EVAL_OUT_ROOT=$COMT_EVAL_DIR/outputs_full $EVAL_PYTHON src/eval/collect.py
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+source "$ROOT/scripts/_paths.sh"   # relative paths -> absolute, before any cd
 E=$ROOT/src/eval
 : "${NAME:?set NAME (a label for the outputs)}" "${MODEL:?set MODEL to the policy HF dir}" "${GPUS:?set GPUS}"
 EVAL_PYTHON=${EVAL_PYTHON:-$(command -v python)}   # the VLMEvalKit client; the active environment unless a separate eval env is given
@@ -19,7 +20,7 @@ export COMT_EVAL_DIR=${COMT_EVAL_DIR:-$PWD/eval_outputs}
 BASE_PORT=${BASE_PORT:-8190}; NPROC=${NPROC:-48}
 N=$(echo "${GPUS//,/ }" | wc -w); PORTS=$BASE_PORT-$((BASE_PORT + N - 1))
 DATA=(MMMU_DEV_VAL MathVista_MINI CharXiv_reasoning_val CharXiv_descriptive_val MMStar PerceptionBench CV-Bench-2D
-      CV-Bench-3D BLINK RealWorldQA VStarBench HRBench4K HRBench8K MME-RealWorld-Lite MMT-Bench_VAL HallusionBench MMVP)
+      CV-Bench-3D BLINK RealWorldQA VStarBench HRBench4K HRBench8K MME-RealWorld-Lite MMT-Bench_VAL HallusionBench)
 
 # server: native resolution, span guard, no reasoning parser (the client strips the <think> block)
 export EXTRA_SERVE_ARGS="--logits-processors comt_rl.guard_v94:CoMTSpanGuardV94 --max-model-len 40960 --max-num-seqs 24 --max-num-batched-tokens 8192"

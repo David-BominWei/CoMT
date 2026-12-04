@@ -18,6 +18,7 @@
 # COMT_GROUND_PORT is reused.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+source "$ROOT/scripts/_paths.sh"   # relative paths -> absolute, before any cd
 PHASE=${PHASE:?set PHASE=rl1 or PHASE=rl2}
 : "${GPUS:?set GPUS, e.g. 0,1,2,3}"
 : "${MODEL_PATH:?set MODEL_PATH to the policy HF directory}"

@@ -31,8 +31,12 @@ NAME=qwen3vl4b MODEL=weights/Qwen3-VL-4B-Instruct GPUS=0,1,2,3 \
 
 | | setting |
 |---|---|
-| benchmarks | MMMU (val), MathVista (mini), CharXiv (reasoning, descriptive), MMStar, PerceptionBench, CV-Bench 2D / 3D, BLINK, RealWorldQA, V*, HRBench 4K / 8K, MME-RealWorld (Lite), MMT-Bench (val), HallusionBench, and MMVP |
+| benchmarks | MMMU (val), MathVista (mini), CharXiv (reasoning, descriptive), MMStar, PerceptionBench, CV-Bench 2D / 3D, BLINK, RealWorldQA, V*, HRBench 4K / 8K, MME-RealWorld (Lite), MMT-Bench (val), HallusionBench |
 | answer | the text after `</think>`, inside `<answer>`; a response with an unclosed `<think>` counts as no answer |
 | judge | gpt-4o-mini |
+
+PerceptionBench is scored with its official protocol, as implemented in VLMEvalKit (`vlmeval/dataset/perceptionbench.py`).
+CharXiv items whose judge call failed (a timeout or an unreadable reply) can be judged again with
+`src/eval/rescore_charxiv.py`; items the judge already scored are kept.
 
 More detail on the scripts: [src/eval/README.md](../src/eval/README.md).

@@ -9,6 +9,7 @@
 # Re-running with the same EXP resumes from the latest checkpoint. Step 150 is the paper's pure-RL row.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+source "$ROOT/scripts/_paths.sh"   # relative paths -> absolute, before any cd
 : "${GPUS:?set GPUS, e.g. 0,1,2,3}"
 : "${MODEL_PATH:?set MODEL_PATH to the pure SFT checkpoint-400 (an HF directory)}"
 : "${COMT_OPD_TEACHER:?set COMT_OPD_TEACHER to the Vero-I step-250 HF directory}"

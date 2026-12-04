@@ -14,7 +14,7 @@ import re
 
 ROOT = os.environ.get("EVAL_OUT_ROOT", os.path.join(os.path.abspath(os.environ.get("COMT_EVAL_DIR", "eval_outputs")), "outputs_lite"))   # outputs_full for full-dataset runs
 DATASETS = ["MMMU_DEV_VAL", "MathVista_MINI", "CharXiv_reasoning_val", "CharXiv_descriptive_val",
-            "PerceptionBench", "CV-Bench-2D", "CV-Bench-3D", "BLINK", "MMVP", "RealWorldQA",
+            "PerceptionBench", "CV-Bench-2D", "CV-Bench-3D", "BLINK", "RealWorldQA",
             "VStarBench", "HRBench4K", "MME-RealWorld"]
 FULL = os.path.basename(ROOT).endswith("full")
 if FULL:   # full runs use the official MME-RealWorld Lite split, plus the four sets the paper table adds
@@ -29,11 +29,8 @@ MODEL_ORDER = ["base_native", "base_veroprompt"]
 
 def overall_from_csv(path, prefer_row=None):
     """prefer_row: when the csv has one data row per split, take the row whose first cell is this
-    name instead of whichever happens to be first. VLMEvalKit does NOT write the splits in a fixed
-    order -- MMMU_DEV_VAL_acc.csv came out "dev, validation" for qwen3vl4b_instruct and
-    comtB9_step200 but "validation, dev" for comtV92_step200 -- so taking rows[1] silently mixes
-    the 150-item dev split with the 900-item validation split from one model to the next. It went
-    unnoticed because comtV92_step200 happened to score 63.33 on both."""
+    name instead of whichever happens to be first: VLMEvalKit does not write the splits in a fixed
+    order (MMMU_DEV_VAL_acc.csv lists dev and validation either way round)."""
     rows = list(csv.reader(open(path, encoding="utf-8")))
     if not rows:
         return None
@@ -73,8 +70,7 @@ def overall_from_json(model, dataset):
 
 
 def rescored_charxiv(model, dataset):
-    """Use rescore_charxiv.py output (tolerant judge-JSON parsing) when present: VLMEvalKit's strict json.loads
-    silently scores 0 when the judge echoes LaTeX into its JSON, which penalizes Vero-format (\\boxed) answers."""
+    """Use the rescore_charxiv.py output when present (the items whose judge call failed, judged again)."""
     if not dataset.startswith("CharXiv"):
         return None
     files = sorted(glob.glob(f"{ROOT}/{model}/*/{model}_{dataset}_gpt-4o-mini-2024-07-18_rescored.xlsx"))

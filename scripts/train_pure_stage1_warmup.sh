@@ -10,6 +10,7 @@
 # the first time; the field caches are not needed.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+source "$ROOT/scripts/_paths.sh"   # relative paths -> absolute, before any cd
 : "${COMT_SFT_DATA:?set COMT_SFT_DATA to the SFT data directory}"
 [ -f "$COMT_SFT_DATA/comt_v95_depthall_notok.json" ] || \
   python3 "$ROOT/scripts/strip_visual_tokens.py" "$COMT_SFT_DATA/comt_v95_depthall.json" "$COMT_SFT_DATA/comt_v95_depthall_notok.json"

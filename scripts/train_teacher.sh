@@ -10,6 +10,7 @@
 # Re-running with the same EXP resumes from the latest checkpoint (trainer.resume_mode=auto).
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+source "$ROOT/scripts/_paths.sh"   # relative paths -> absolute, before any cd
 : "${GPUS:?set GPUS, e.g. 0,1,2,3}"
 : "${MODEL_PATH:?set MODEL_PATH to the Qwen3-VL-4B-Instruct directory}"
 : "${COMT_DATA_DIR:?set COMT_DATA_DIR to the directory with the vero_subset jsonl files and images}"

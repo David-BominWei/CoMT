@@ -30,7 +30,7 @@ LITE_DIR = os.path.join(HERE, "lite_indices")
 # Vero's system prompt, the same file the RL stage uses
 VERO_SYSTEM_PROMPT = os.path.join(HERE, "..", "train", "rl", "prompts", "system_prompt_chatting.txt")
 ALL_DATASETS = ["MMMU_DEV_VAL", "MathVista_MINI", "CharXiv_reasoning_val", "CharXiv_descriptive_val",
-                "PerceptionBench", "CV-Bench-2D", "CV-Bench-3D", "BLINK", "MMVP", "RealWorldQA",
+                "PerceptionBench", "CV-Bench-2D", "CV-Bench-3D", "BLINK", "RealWorldQA",
                 "VStarBench", "HRBench4K", "MME-RealWorld"]
 JUDGE = {}  # per-benchmark judge overrides; every benchmark uses gpt-4o-mini
 

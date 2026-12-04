@@ -35,8 +35,8 @@ images and the frozen experts, so `scripts/build_sft_caches.py` rebuilds them ex
 COMT_TEACHERS_DIR=weights CUDA_VISIBLE_DEVICES=0 python scripts/build_sft_caches.py data/sft
 ```
 
-Build them before a real run. Without them the dense depth and DINOv2 losses are 0. The SFT launcher warns before it
-starts when a cache directory is missing or empty, and the trainer warns about missing files.
+The SFT launcher checks before it starts that every image, mask and cache file of the data is present
+(`scripts/check_sft_caches.py`), and stops with a list of what is missing.
 
 The per-image caches are named `md5(image path relative to COMT_SFT_DATA)[:16]`. The launcher passes
 `cache_key_root=$COMT_SFT_DATA` so that the names match.

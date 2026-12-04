@@ -27,7 +27,6 @@ SPECS = {
     "CV-Bench-2D": dict(stratum="category", target=300),
     "CV-Bench-3D": dict(stratum="category", target=300),
     "BLINK": dict(stratum="category", target=300),
-    "MMVP": dict(stratum=None, target=None),  # 300 rows, scored as image pairs: keep whole
     "RealWorldQA": dict(stratum=None, target=300),
     "VStarBench": dict(stratum=None, target=None),  # 191 rows: keep whole
     # 4 consecutive rows = one question with rotated options (cycle_category 0-3), scored together

@@ -28,5 +28,5 @@ The per-image caches are keyed by `md5(path of the image relative to COMT_SFT_DA
 original host's caches were keyed. The two field caches are deterministic functions of the images and the frozen
 experts (Depth-Anything-V2-Large levels 4/11/17/23 at 518 px, L2-normalised per patch; dinov2-with-registers-large):
 `COMT_TEACHERS_DIR=<weights> python scripts/build_sft_caches.py <COMT_SFT_DATA>` builds both (one GPU, about 40 min, can be
-sharded); without them the `GistDepth` and DINO-field losses are 0, so build them before a real run. The launcher warns before
-starting when a cache directory is missing or empty, and the trainer warns on missing field files.
+sharded). The launcher checks that every image, mask and cache file is present before it starts
+(`scripts/check_sft_caches.py`) and stops with a list of what is missing.

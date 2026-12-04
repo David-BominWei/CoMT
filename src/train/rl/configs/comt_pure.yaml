@@ -2,7 +2,7 @@
 # removed, run as one 150-step run from the pure SFT checkpoint-400 (RL-1's 100 steps and RL-2's 50 collapsed, same OPD
 # schedule: coefficient 0.1 for 100 steps, linear decay to 0.005 over 50). No span guard, no forced-token masking, no
 # grounding service or grounding reward, no heads, no token-level advantage. What stays: GSPO + dynamic sampling, the
-# v3mi prompt mix, data seed 941, OPD to Vero-I step 250 on stem / chart prompts (noblock=first: a response without a
+# v3mi prompt mix, data seed 941, OPD to the text-only RL teacher on stem / chart prompts (noblock=first: a response without a
 # global block has the term over the whole response), KL low_var_kl, offloaded reference.
 # Run: scripts/train_pure_stage2_rl.sh
 defaults:
@@ -27,15 +27,15 @@ actor_rollout_ref:
   nccl_timeout: 3600
   actor:
     use_kl_loss: true
-    kl_loss_coef: 0.1           # OPD coefficient (the KL reference is the Vero-I teacher)
+    kl_loss_coef: 0.1           # OPD coefficient: the KL term is taken against the text-only RL teacher
     kl_loss_type: low_var_kl
   ref:
     model:
-      path: "${oc.env:COMT_OPD_TEACHER}"   # Vero-I step 250
+      path: "${oc.env:COMT_OPD_TEACHER}"   # the text-only RL teacher (step 250)
     fsdp_config:
       param_offload: true
   rollout:
-    gpu_memory_utilization: 0.55          # 4 GPUs without the grounding service (the original ran 8 GPUs at 0.7)
+    gpu_memory_utilization: 0.55          # 4 GPUs; 0.7 on 8 GPUs
 
 comt:
   opd:

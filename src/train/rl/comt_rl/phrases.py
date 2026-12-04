@@ -8,7 +8,7 @@ model looked for an object and found none; v92 and older also emit a `<|dino_*|>
 import json
 import re
 
-# v94 token set (2026-10-22): gdino pads are <|gdino_pad_1..16|>, and a SAM span may close on <|sam_empty|> instead of
+# CoMT token set: gdino pads are <|gdino_pad_1..16|>, and a SAM span may close on <|sam_empty|> instead of
 # <|sam_end|> ("looked, found nothing"); the legacy single-pad / <|dino_*|> layouts still match for the v92/v93 models.
 SPAN_RE = {c: re.compile(re.escape(f"<|{c}_start|>") + r"(?:" + re.escape(f"<|{c}_pad") + r"(?:_\d+)?\|>)+" + re.escape(f"<|{c}_end|>"))
            for c in ("dino", "gdino", "gdepth")}

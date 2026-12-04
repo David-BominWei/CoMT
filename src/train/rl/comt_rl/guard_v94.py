@@ -8,7 +8,7 @@ Channels and their forced interiors (the g16m SFT targets, comt_v86_g16m.json):
 The end-or-empty decision of a SAM span is the policy's (both sides are CE-trained in the SFT: <|sam_end|> on object
 spans, <|sam_empty|> on the 2,953 empty spans); COMT_SAM_EMPTY_MODE selects how the guard treats it:
   choice       both tokens keep their logits, everything else is banned (default; RL rollouts)
-  never        <|sam_end|> forced (V92 behaviour; the apples-to-apples lite-eval setting)
+  never        <|sam_end|> forced (the setting for lite-eval comparisons)
   threshold:P  <|sam_empty|> iff its probability renormalised over {end, empty} exceeds P
 (The first version of this guard asked pad-vs-empty right after <|sam_start|>, a position the SFT never trains, which is
 why checkpoint-600 "chose" empty 97% of the time there.)
@@ -18,7 +18,7 @@ repetition-loop stop as in guard.py. COMT_GUARD_RL=1 = rollout mode (no soft ban
 Pads, <|gdino_end|>, <|gdepth_end|> and <point_end> are forced, so the RL actor must exclude them from the policy-gradient
 loss (ray_trainer._comt_forced_ids); every <|X_start|> and, in choice mode, <|sam_end|> / <|sam_empty|> stay in the loss.
 Usage: logits_processors=["comt_rl.guard_v94:CoMTSpanGuardV94"] (comt_rl installed with src/train/rl).
-2026-10-23 (vectorised): the per-request step used ~30 scalar GPU writes (one CUDA launch each) plus a set union per
+the per-request step used ~30 scalar GPU writes (one CUDA launch each) plus a set union per
 token, which made 12k-token rollouts CPU-bound (GPU idle, NCCL watchdog abort of the other ranks). The bans are now
 one indexed write from a per-device cached index tensor, `only()` is a fill_ plus one write, and the end-vs-empty
 choice keeps both logits without a host sync. Same logits as before (checked against the scalar version).
@@ -34,7 +34,7 @@ from comt_rl.guard import _is_loop
 
 NEG = -float("inf")
 N_GDINO = int(os.environ.get("COMT_N_GDINO_PADS", "16"))
-# 2026-10-30 multi-image nudge (rollout only, off unless COMT_MI_NUDGE_P > 0): when the text names a later image ("Image 2",
+# multi-image nudge (rollout only, off unless COMT_MI_NUDGE_P > 0): when the text names a later image ("Image 2",
 # "second picture") and fewer gdino blocks than that ordinal have been emitted, add COMT_MI_NUDGE_BIAS to the gdino start
 # logit for the next COMT_MI_NUDGE_WIN tokens, on a random COMT_MI_NUDGE_P fraction of requests. The start token stays in the
 # policy-gradient loss (not a forced token), so a positive advantage raises its own probability: RL with a hint.
@@ -80,7 +80,7 @@ class CoMTSpanGuardV94(AdapterLogitsProcessor):
                                                                 "<|dino_start|>", "<|dino_pad|>", "<|dino_end|>")) if i is not None]
         self.eos = [i for i in (_tid(tok, "<|im_end|>"), _tid(tok, "<|endoftext|>")) if i is not None]
         self.stop_id = _tid(tok, "<|endoftext|>")
-        self.max_spans = int(os.environ.get("COMT_MAX_SPANS", "32"))   # 2026-10-23: 20 -> 32 (user)
+        self.max_spans = int(os.environ.get("COMT_MAX_SPANS", "32"))   # 20 -> 32 
         self.point_budget = int(os.environ.get("COMT_POINT_BUDGET", "24"))
         self.norepeat_n = int(os.environ.get("COMT_NOREPEAT_NGRAM", "4"))
         self.rl_mode = os.environ.get("COMT_GUARD_RL", "0") == "1"

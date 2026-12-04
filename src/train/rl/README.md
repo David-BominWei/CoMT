@@ -21,3 +21,11 @@ verl checkpoints keep the HF policy under `global_step_N/actor/huggingface` (`ch
 `hf_model`) and the actor writes the head weights to `<out>/checkpoints/<EXP>/comt_heads/heads_update<N>.pt`
 (`COMT_AUX_SAVE_DIR`); the export tool pairs the two. verl writes only its own files into `actor/huggingface`, so the
 processor files are taken from `--template` (the previous stage's policy).
+
+## On-policy distillation
+
+The OPD term reuses verl's KL loss with the text-only RL teacher as the reference model. On the student's own rollouts,
+the teacher scores the sampled tokens, and the loss is the sampled-token KL surrogate `low_var_kl`
+(`r - log r - 1` with `r = p_teacher / p_student`, clipped for numerical stability). It applies to stem and chart
+prompts, starts after the sentence with the last global block, and skips sentences that contain visual tokens
+(`comt.opd` in `configs/comt_base.yaml`). Its coefficient is 0.1 in RL-1 and decays linearly to 0.005 over RL-2.

@@ -5,7 +5,7 @@
 #   NAME=<label> MODEL=<hf dir> GPUS=0,1 [EVAL_PYTHON=<python of a separate eval env>] COMT_EVAL_DIR=<out> \
 #     bash scripts/eval.sh [--lite] [run_eval.py options, e.g. --data MMStar HRBench4K]
 #
-# By default it runs the paper's benchmarks in full (the 16 sets of the paper table and MMVP). --data picks a subset.
+# By default it runs the paper's 16 benchmarks in full. --data picks a subset.
 # --lite runs the lite subsets (about 300 items per benchmark) used to monitor training instead.
 #
 # Run it with the environment of scripts/setup_env.sh comt active (vllm and vlmeval). With the paper's separate
@@ -16,6 +16,7 @@
 # The judge key is OPENAI_API_KEY.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+source "$ROOT/scripts/_paths.sh"   # relative paths -> absolute, before any cd
 E=$ROOT/src/eval
 : "${NAME:?set NAME (a label for the outputs)}" "${MODEL:?set MODEL to the HF model dir}" "${GPUS:?set GPUS}"
 EVAL_PYTHON=${EVAL_PYTHON:-$(command -v python)}   # the VLMEvalKit client; the active environment unless a separate eval env is given
@@ -26,7 +27,7 @@ EXTRA=(); [ "${VERO_PROMPT:-0}" = 1 ] && EXTRA+=(--vero-prompt)
 
 # the paper's benchmarks, in full, unless --lite is given
 DATA=(MMMU_DEV_VAL MathVista_MINI CharXiv_reasoning_val CharXiv_descriptive_val MMStar PerceptionBench CV-Bench-2D
-      CV-Bench-3D BLINK RealWorldQA VStarBench HRBench4K HRBench8K MME-RealWorld-Lite MMT-Bench_VAL HallusionBench MMVP)
+      CV-Bench-3D BLINK RealWorldQA VStarBench HRBench4K HRBench8K MME-RealWorld-Lite MMT-Bench_VAL HallusionBench)
 ARGS=(); LITE=0; HAS_DATA=0
 for a in "$@"; do
   case "$a" in

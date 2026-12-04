@@ -38,7 +38,7 @@ _logger = logging.getLogger(__name__)
 
 SAM_START_TOKEN = "<|sam_start|>"
 SAM_END_TOKEN = "<|sam_end|>"
-# v86: closes a SAM span whose probe found nothing. The model chooses it over <|sam_end|>
+# closes a SAM span whose probe found nothing. The model chooses it over <|sam_end|>
 # from the pad hidden states alone -- no projection head runs at inference -- so it keeps its
 # CE label, and every place that treats <|sam_end|> as *the* terminator has to accept it too.
 SAM_EMPTY_TOKEN = "<|sam_empty|>"
@@ -52,7 +52,7 @@ _QUANTIZER_STAT_MAP = {
 
 
 def _eq_pad(ids_tensor, pad_id):
-    """ids == pad_id where pad_id is an int or a tuple/list of ints (2026-10-22 g16: 16 distinct gdino pad tokens)."""
+    """ids == pad_id where pad_id is an int or a tuple/list of ints (g16: 16 distinct gdino pad tokens)."""
     if isinstance(pad_id, (tuple, list)):
         return torch.isin(ids_tensor, torch.as_tensor(list(pad_id), device=ids_tensor.device, dtype=ids_tensor.dtype))
     return ids_tensor == int(pad_id)
@@ -313,7 +313,7 @@ class SamBranch(nn.Module):
         gdino_token_ids: tuple | None = None,   # (start, pad, end) for <|gdino_*|>
         gdepth_token_ids: tuple | None = None,  # (start, pad, end) for <|gdepth_*|>
         global_gist_dir: str | None = None,
-        gdepth_head_mode: str = "infonce",          # v63: {"infonce" (default), "reconstruct"}
+        gdepth_head_mode: str = "infonce",          # {"infonce" (default), "reconstruct"}
         gdepth_recon_mlp_hidden: int = 512,
         gdepth_recon_use_conv: bool = True,
         gdepth_rec_weight: float = 1.0,
@@ -395,18 +395,17 @@ class SamBranch(nn.Module):
         self.gdepth_aligner = (DinoAligner(feature_dim=self.dino_feature_dim, tau=dino_tau, queue_size=dino_queue_size,
                                            center_ema=dino_center_ema, center_momentum=dino_center_momentum,
                                            diag_name="gist-depth") if self.enable_gist_head else None)
-        # v63: optional depth-RECONSTRUCTION head replacing the gdepth InfoNCE alignment. Kept opt-in
-        # (mode defaults to "infonce" so v58/v62 are byte-identical). The InfoNCE head/aligner above are
-        # left built for backward-compat + A/B; only ONE is used per `gdepth_head_mode`.
+        # optional depth-RECONSTRUCTION head replacing the gdepth InfoNCE alignment (gdepth_head_mode; the
+        # default "infonce" keeps the alignment). Both are built; only ONE is used per `gdepth_head_mode`.
         self.gdepth_head_mode = str(gdepth_head_mode).strip().lower()
-        # v82: "dual_da_level" runs BOTH gdepth paths at once. Measured motivation -- grouping every
+        # "dual_da_level" runs BOTH gdepth paths at once. Measured motivation -- grouping every
         # evaluated model by gdepth mode, CV-Bench-3D Distance is 89.9 (n=3) under da_native and
         # 88.3 (n=6) under v80_level_recon, while the Depth sub-score moves the other way. The two
         # objectives appear to protect different halves of the 3D task, so instead of choosing, sum
         # them. These predicates keep every existing single-mode config behaving exactly as before.
         self._gdepth_use_da = self.gdepth_head_mode in ("da_native", "dual_da_level")
         self._gdepth_use_level = self.gdepth_head_mode in ("v80_level_recon", "dual_da_level")
-        # v83: the 4 tokens are expanded into patch fields and decoded by the FROZEN
+        # the 4 tokens are expanded into patch fields and decoded by the FROZEN
         # DepthAnything DPT head, so lowering the loss requires the tokens to carry depth.
         self._gdepth_use_dpt = self.gdepth_head_mode == "v83_dpt_recon"
         self.gdepth_rec_weight = float(gdepth_rec_weight)
@@ -479,7 +478,7 @@ class SamBranch(nn.Module):
         self.sam_token_id = int(sam_token_id)
         self.sam_start_token_id = None if sam_start_token_id is None else int(sam_start_token_id)
         self.sam_end_token_id = None if sam_end_token_id is None else int(sam_end_token_id)
-        # v86: a span may close on <|sam_empty|> instead. Those spans have no mask to predict --
+        # a span may close on <|sam_empty|> instead. Those spans have no mask to predict --
         # the probe found nothing -- so they are pulled toward a null latent rather than decoded.
         self.sam_empty_token_id = None if sam_empty_token_id is None else int(sam_empty_token_id)
         # The target an empty span's pooled latent is pulled toward. Learned rather than fixed at
@@ -1269,7 +1268,7 @@ class SamBranch(nn.Module):
                 d = np.load(path)
                 gd = d["gdino"].astype("float32")
                 gp = d["gdepth"].astype("float32") if "gdepth" in d else None
-                # v63: reconstruction target -- per-image min-max [0,1] 32x32 depth map (larger=nearer).
+                # reconstruction target -- per-image min-max [0,1] 32x32 depth map (larger=nearer).
                 gm = d["gdepth_map"].astype("float32") if "gdepth_map" in d else None
                 # v64 da_native: 4 mean-pooled DepthAnything intermediate levels [4,1024], L2-normed.
                 gda = d["gdepth_da"].astype("float32") if "gdepth_da" in d else None
@@ -1459,11 +1458,11 @@ class SamBranch(nn.Module):
         # take the 4 positions BETWEEN <|gdino_start|> and <|gdino_end|> (robust to distinct pad ids
         # <|gdino_pad_1..4|>), so the ablation's 4 distinct learned slot tokens are read correctly.
         Z = None
-        if (os.environ.get("COMT_V80_DISTINCT_PADS") or (self.gdino_ids and isinstance(self.gdino_ids[1], (tuple, list)))) and self.gdino_ids and self.gdino_ids[0] is not None:   # 2026-10-22 g16: a pad-id SET always uses the bracket path
+        if (os.environ.get("COMT_V80_DISTINCT_PADS") or (self.gdino_ids and isinstance(self.gdino_ids[1], (tuple, list)))) and self.gdino_ids and self.gdino_ids[0] is not None:   # g16: a pad-id SET always uses the bracket path
             gstart_id, _, gend_id = self.gdino_ids
             sp = (input_ids_row == int(gstart_id)).nonzero(as_tuple=False).flatten()
             ep = (input_ids_row == int(gend_id)).nonzero(as_tuple=False).flatten()
-            # 2026-10-22 g16: ALL K pads between the block_idx-th <|gdino_start|> and its <|gdino_end|> (K=16 for the
+            # g16: ALL K pads between the block_idx-th <|gdino_start|> and its <|gdino_end|> (K=16 for the
             # g16 data with <|gdino_pad_1..16|>, K=4 for the old data); the field decoder is K-agnostic.
             if int(sp.numel()) > int(block_idx):
                 s0 = int(sp[int(block_idx)]); _after = ep[ep > s0]
@@ -1490,7 +1489,7 @@ class SamBranch(nn.Module):
                     print(f"[v80-dump] wrote {_fp} Z{tuple(Z.shape)} Y{tuple(target.shape)}", flush=True)
             active = hidden_states_row.new_ones(())
             if True:
-                # REVISED decomposed objective (user spec). target = global mean mu + spatial residual R.
+                # Decomposed objective. target = global mean mu + spatial residual R.
                 #   L = lam_g*(1-cos(mu_hat,mu)) + lam_r*(Huber(R*_hat,R*) + 0.25*(1-cos(R*_hat,R*)))
                 #       + lam_p*InfoNCE_positional   ; R* = per-feature-std-standardized residual (stopgrad).
                 # ALWAYS ON when v80_field_recon (this fn only runs then). The Z_dec unit-RMS stabilization
@@ -1828,7 +1827,7 @@ class SamBranch(nn.Module):
                 _dummy = sum(p.sum() for p in self.gdepth_head.parameters()) * 0.0
                 losses["gist_depth_loss"] = self._ddp_safe_zero_loss(zero) + _dummy
                 losses["gist_depth_active"] = zero.clone()
-        # ---- gdepth: reconstruct (v63) OR InfoNCE ----
+        # ---- gdepth: reconstruct OR InfoNCE ----
         elif self.enable_gist_head and self.gdepth_head_mode == "reconstruct" and self.gdepth_recon_head is not None:
             if gist_recon_pads:
                 terms = []
@@ -2052,7 +2051,7 @@ class SamBranch(nn.Module):
                     if _s is not None:
                         gist_ds.append(_s); gist_dt.append(_t)
                 if self._gdepth_use_da and self.gdepth_da_aligner is not None:
-                    # v64: collect the 4 <gdepth> pad hiddens + pooled DepthAnything-level target + stable id.
+                    # collect the 4 <gdepth> pad hiddens + pooled DepthAnything-level target + stable id.
                     _pads = self._extract_gist_pads(_ir, _hr, sample_labels, self.gdepth_ids)
                     if _pads is not None and _gda_t is not None and int(_pads.shape[0]) >= 4:
                         gist_da_pads.append(_pads[:4])
@@ -2065,7 +2064,7 @@ class SamBranch(nn.Module):
                         gist_dpt_pads.append(_pads[:4])
                         gist_dpt_maps.append(torch.as_tensor(_gm_t, device=_hr.device))
                 if self._gdepth_use_level and self.gdepth_level_head is not None:
-                    # v80: collect the raw 4 <gdepth> pad hiddens + the DENSE per-level DepthAnything
+                    # collect the raw 4 <gdepth> pad hiddens + the DENSE per-level DepthAnything
                     # field [4,gh,gw,D] + the [32,32] depth-map target. Token j supervises level j, so
                     # unlike da_native nothing is pooled and the 4 tokens cannot collapse onto one another.
                     _pads = self._extract_gist_pads(_ir, _hr, sample_labels, self.gdepth_ids)
@@ -2076,7 +2075,7 @@ class SamBranch(nn.Module):
                         gist_lvl_maps.append(torch.as_tensor(_gm_t, device=_hr.device))
                 elif (self.gdepth_head_mode == "reconstruct" and self.gdepth_recon_head is not None
                       and not (self._gdepth_use_da or self._gdepth_use_level or self._gdepth_use_dpt)):
-                    # v63: collect the raw 4 <gdepth> pad hiddens + the [32,32] depth-map target.
+                    # collect the raw 4 <gdepth> pad hiddens + the [32,32] depth-map target.
                     _pads = self._extract_gist_pads(_ir, _hr, sample_labels, self.gdepth_ids)
                     if _pads is not None and _gm_t is not None and int(_pads.shape[0]) >= 4:
                         gist_recon_pads.append(_pads[:4])

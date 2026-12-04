@@ -43,7 +43,7 @@ class CoMTActorMixin:
         return self.comt_aux
 
     def _comt_total_grad_norm(self):
-        """[v2.21] total gradient norm over the (sharded) parameters without clipping: the optimizer's own collective with max_norm=inf."""
+        """total gradient norm over the (sharded) parameters without clipping: the optimizer's own collective with max_norm=inf."""
         inf = float("inf")
         if isinstance(self.actor_module, FSDP):
             return self.actor_module.clip_grad_norm_(max_norm=inf)

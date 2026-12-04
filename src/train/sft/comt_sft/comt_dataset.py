@@ -10,7 +10,7 @@ from torch.utils.data import Dataset
 SAM_START_TOKEN = "<|sam_start|>"
 SAM_END_TOKEN = "<|sam_end|>"
 SAM_PAD_TOKEN = "<|sam_pad|>"
-# v86: a span that found nothing closes on <|sam_empty|> instead of <|sam_end|> and carries no mask.
+# a span that found nothing closes on <|sam_empty|> instead of <|sam_end|> and carries no mask.
 SAM_EMPTY_TOKEN = "<|sam_empty|>"
 DEPTH_START_TOKEN = "<|depth_start|>"
 DEPTH_END_TOKEN = "<|depth_end|>"
@@ -68,7 +68,7 @@ TOKEN_TO_SPECIAL_SPAN = {
     "<sam>": SAM_START_TOKEN + SAM_PAD_TOKEN * DEFAULT_SAM_TASK_TOKEN_COUNT + SAM_END_TOKEN,
     "<sam3>": SAM_START_TOKEN + SAM_PAD_TOKEN * DEFAULT_SAM_TASK_TOKEN_COUNT + SAM_END_TOKEN,
     "<depth>": DEPTH_START_TOKEN + DEPTH_PAD_TOKEN * DEFAULT_DEPTH_TASK_TOKEN_COUNT + DEPTH_END_TOKEN,
-    # v50: per-object DINO localization span + global gist spans
+    # per-object DINO localization span + global gist spans
     "<dino>": DINO_START_TOKEN + DINO_PAD_TOKEN * DEFAULT_DINO_TASK_TOKEN_COUNT + DINO_END_TOKEN,
     "<gdino>": GDINO_START_TOKEN + GDINO_PAD_TOKEN * DEFAULT_GDINO_TOKEN_COUNT + GDINO_END_TOKEN,
     "<gdepth>": GDEPTH_START_TOKEN + GDEPTH_PAD_TOKEN * DEFAULT_GDEPTH_TOKEN_COUNT + GDEPTH_END_TOKEN,

@@ -43,8 +43,8 @@ class CoMTTrainerMixin:
                     "n_junk", "n_contra", "n_dup", "n_ungrounded", "n_unsure", "n_extra_global", "n_pt_ok", "n_pt_wrong", "n_point",
                     "n_sam", "n_gdino", "n_gdepth", "n_grounded", "n_empty", "n_empty_ok", "n_empty_bad", "n_empty_unc",
                     "accuracy", "format", "overlong_reward", "truncated", "forced_stop", "n_forbidden", "length_budget",
-                    "n_bound_gdino", "n_bound_gdepth", "n_unbound_global", "n_dup_pen", "n_empty_nophrase",   # v2.12
-                    "n_zero_contra", "first_miss", "r_abs", "n_blind"]   # v2.13 / v2.14
+                    "n_bound_gdino", "n_bound_gdepth", "n_unbound_global", "n_dup_pen", "n_empty_nophrase",
+                    "n_zero_contra", "first_miss", "r_abs", "n_blind"]
             out = {}
             for k in keys:
                 if k in nt:
@@ -59,7 +59,7 @@ class CoMTTrainerMixin:
                 if k in nt:
                     v = np.asarray([float(x) for x in nt[k]], dtype=np.float64)
                     out[f"reward/{name}_frac"] = float((v > 0).mean())
-            if "n_img" in nt and "n_bound_gdino" in nt:   # v2.12 multi-image binding monitor (rows with >= 2 images)
+            if "n_img" in nt and "n_bound_gdino" in nt:   # multi-image binding monitor (rows with >= 2 images)
                 ni = np.asarray([float(x) for x in nt["n_img"]]); nb = np.asarray([float(x) for x in nt["n_bound_gdino"]])
                 nu = np.asarray([float(x) for x in nt["n_unbound_global"]]) if "n_unbound_global" in nt else np.zeros_like(ni)
                 mi = ni >= 2
@@ -105,7 +105,7 @@ class CoMTTrainerMixin:
             print(f"[comt_log_panels] skipped: {exc}")
 
     def _comt_quality_topup(self, batch):
-        """[CoMT] reward v2.5 quality top-up: the judge paid the emission floors of the global blocks (lam*rho_min*g); here
+        """[CoMT] reward quality top-up: the judge paid the emission floors of the global blocks (lam*rho_min*g); here
         the decode-and-verify quality from the actor's old-log-prob pass (comt_q_gdino / comt_q_gdepth, NaN = no block or
         no target) adds lam*(1-rho_min)*g*kappa(q) at the response's last token. Every top-up needs a correct answer
         (the gdino PRESENCE floor, paid by the judge, does not); depth and local also need a natural-image domain. Returns metrics."""
@@ -131,11 +131,11 @@ class CoMTTrainerMixin:
             f = (flt("format") > 0).float()
             m = torch.tensor([str(a) not in MATH_LIKE_DOMAINS for a in nt["ability"]], dtype=torch.float32)
             fin = torch.tensor([not bool(t) for t in nt["truncated"]], dtype=torch.float32) if "truncated" in nt else torch.ones(n)
-            top_g = lam_g * (1.0 - rho) * gg * kappa(qg, qg_lo, qg_hi) * c     # v2.11: the gdino reconstruction top-up needs a correct answer (user 05:05)
+            top_g = lam_g * (1.0 - rho) * gg * kappa(qg, qg_lo, qg_hi) * c     # the gdino reconstruction top-up needs a correct answer (user 05:05)
             top_d = lam_d * (1.0 - rho) * gd * kappa(qd, qd_lo, qd_hi) * c * m
             top_l = lam_l * (1.0 - rho) * sl * ql.nan_to_num(0.0).clamp(0.0, 1.0) * c * m   # kappa_loc already in [0,1]
             topup = f * fin * (top_g + top_d + top_l)
-            # [v2.23, 2026-11-08] decoded-mask verdict (comt_rl.actor_aux): -comt.dec_junk_pen per span whose DECODED mask duplicated an
+            # decoded-mask verdict (comt_rl.actor_aux): -comt.dec_junk_pen per span whose DECODED mask duplicated an
             # earlier decoded mask of the response or missed every SAM3 instance of its own phrase, any answer / format, cap dec_junk_cap.
             dec_out = {}
             if "comt_q_dec_n" in batch.batch:
@@ -153,7 +153,7 @@ class CoMTTrainerMixin:
             scores[torch.arange(n), last] += topup.to(scores.dtype).to(scores.device)
             out = {"comt/topup_mean": float(topup.mean()), "comt/topup_gdino_mean": float((f * fin * top_g).mean()),
                    "comt/topup_depth_mean": float((f * fin * top_d).mean()), "comt/topup_local_mean": float((f * fin * top_l).mean())}
-            out.update(dec_out)   # v2.23
+            out.update(dec_out)
             for name in ("local", "mask_iou", "dino_obj", "empty"):
                 key = f"comt_q_{name}"
                 if key in batch.batch:
@@ -180,7 +180,7 @@ class CoMTTrainerMixin:
             self._comt_struct_ids_cache = {t: i for t, i in ids.items() if i is not None and i != self.tokenizer.unk_token_id}
         return self._comt_struct_ids_cache
 
-    # ------------------------------------------------------------------ [OPD + tok-adv, 2026-10-24] --------------------
+    # ------------------------------------------------------------------ [OPD + tok-adv] --------------------
     def _comt_visual_ids(self, device):
         """Every CoMT visual-token id (span starts, pads, ends, <|sam_empty|>, <point>, <point_end>, legacy dino/depth): the
         tokens excluded from the on-policy-distillation term (a text teacher never emits them)."""
@@ -217,7 +217,7 @@ class CoMTTrainerMixin:
         (actor_rollout_ref.ref.model.path): response tokens of prompts whose ability is in comt.opd.domains, minus every
         visual token and every guard-forced token. Writes batch.batch["opd_mask"] (dp_actor restricts the KL loss to it)
         and returns metrics, including the student-teacher k3 gap on those tokens. Off unless comt.opd.enable.
-        v2 (user, 2026-10-24) -- the teacher never saw the CoMT narration, so the KL also skips it:
+        v2  -- the teacher never saw the CoMT narration, so the KL also skips it:
           comt.opd.start_after_global (default true): the term starts after the sentence that holds the LAST global block
             (gdino/gdepth end), so the opening template ("Scene survey: <gdino> Near-to-far: <gdepth> ...") is never pulled
             toward plain text; a response without a global block starts at its first token;
@@ -233,7 +233,7 @@ class CoMTTrainerMixin:
             resp = batch.batch["responses"]; dev = resp.device
             rm = batch.batch["response_mask"].bool() if "response_mask" in batch.batch else batch.batch["attention_mask"][:, -resp.shape[1]:].bool()
             # real response tokens incl. the guard-forced ones: comt.mask_forced_tokens zeroes response_mask at every forced token
-            # (pads AND the gdino/gdepth end tags) before this runs, so the global-block search must not use rm (v2.1 fix, 2026-10-24)
+            # (pads AND the gdino/gdepth end tags) before this runs, so the global-block search must not use rm (fix)
             am = batch.batch["attention_mask"][:, -resp.shape[1]:].bool() if "attention_mask" in batch.batch else rm
             dom = torch.tensor([str(a) in domains for a in batch.non_tensor_batch["ability"]], dtype=torch.bool, device=dev)
             vis = torch.isin(resp, self._comt_visual_ids(dev)) | torch.isin(resp, self._comt_forced_ids(dev))
@@ -247,14 +247,13 @@ class CoMTTrainerMixin:
             if bool(opd.get("start_after_global", True)):
                 last_g = torch.where(torch.isin(resp, glob_end) & am, pos, torch.full_like(pos, -1)).max(dim=1).values      # -1 = no block
                 first_end = torch.where(is_end & (pos > last_g.unsqueeze(1)), pos, torch.full_like(pos, L)).min(dim=1).values
-                # v2.2 (2026-10-25): comt.opd.noblock = what a domain row WITHOUT a global block gets.
-                #   "first" (default = v2/v2.1 behaviour): taught from its first token;
+                # comt.opd.noblock = what a domain row WITHOUT a global block gets.
+                #   "first" (default): taught from its first token;
                 #   "after_lead_in": taught from the 2nd token after its first sentence end, so neither the lead-in nor the token
                 #       at the branch point (where "Global scan: <gdino>" would have started) is pulled toward the teacher;
                 #   "none": not taught at all -- the teacher's reasoning is reachable only through the gdino branch.
-                # Why: with "first", at the branch point the teacher is far more confident in plain text than the student
-                # (it never saw a gdino block), so the KL pushed the no-gdino branch up: stem/chart gdino presence fell
-                # 92% -> 69% by step 38 of COMTV96_opd_tokadv_from_ck400 while the control held 82-86%.
+                # With "first", at the branch point the teacher (which never saw a gdino block) prefers plain text, so the
+                # KL pushes the no-gdino branch up. CoMT uses "none".
                 nb = str(opd.get("noblock", "first"))
                 if nb == "none":
                     nb_start = torch.full_like(first_end, L)
@@ -282,10 +281,10 @@ class CoMTTrainerMixin:
             batch.batch["opd_mask"] = mask.to(torch.int64)
             n = float(mask.sum()); out = {"comt/opd_frac_tokens": n / max(1.0, float(rm.sum())),
                                           "comt/opd_frac_resp": float(dom.float().mean()), "comt/opd_tokens": n, **extra}
-            # [OPD schedule, user 2026-10-24] comt.opd.hold_steps / decay_steps / floor_coef: the KL coefficient stays at its
+            # [OPD schedule] comt.opd.hold_steps / decay_steps / floor_coef: the KL coefficient stays at its
             # configured value for hold_steps, decays linearly to floor_coef over decay_steps, then holds the floor (a weak
-            # anchor to the teacher, 0 = none) so the policy is free to move past the teacher later. Steps count from the run
-            # start (global_steps). Passed to the actor as batch.meta_info["opd_kl_coef"]; without a schedule nothing is passed.
+            # anchor to the teacher, 0 = none) so the policy is free to move past the teacher later. Steps count from the
+            # start of the run (global_steps). Passed to the actor as batch.meta_info["opd_kl_coef"]; without a schedule nothing is passed.
             hold = int(opd.get("hold_steps", 0) or 0); decay = int(opd.get("decay_steps", 0) or 0)
             if hold > 0 or decay > 0:
                 floor = float(opd.get("floor_coef", 0.0) or 0.0)
@@ -312,11 +311,10 @@ class CoMTTrainerMixin:
             return {}
 
     def _comt_uniform_group_advantage(self, batch):
-        """[v2.17, 2026-10-31] Groups whose rollouts all have the same task accuracy (the uniform-correct quota keeps them so the
+        """Groups whose rollouts all have the same task accuracy (the uniform-correct quota keeps them so the
         policy learns grounding on prompts it already solves) get their sequence advantage recomputed. GRPO divides by the
-        group std, which in those groups is the grounding spread alone: median 0.017 in COMTV96_v216_from_s150 steps 41-56,
-        below 0.01 in 106 of 223 groups, sometimes 1e-6 float noise, yet |adv| ~ 1.4 = as strong as right-vs-wrong; those
-        groups carried 23% of the gradient mass. With comt.uniform_adv_scale = s > 0:
+        group std, which in those groups is the grounding spread alone and often tiny (down to float noise), so a small
+        grounding difference gets an advantage as strong as right-vs-wrong. With comt.uniform_adv_scale = s > 0:
             adv = clip((r - mean_r) / s, +-comt.uniform_adv_clip)   if max(r) - min(r) >= comt.uniform_min_spread
             adv = 0                                                 otherwise (nothing to learn; the token credit still applies)
         s = 0.5 ~ the reward std of a mixed group, so a 0.05 better grounding earns +0.1. Mixed-accuracy groups are untouched.
@@ -358,14 +356,12 @@ class CoMTTrainerMixin:
             return {}
 
     def _comt_std_floor_advantage(self, batch):
-        """[v2.18, 2026-11-01] Mixed-accuracy groups with a tiny reward std. In COMTV96_v217_from_s150 steps 1-56 the judge's
-        partial credit (0.022 / 0.033 / 0.067 / 0.1 ...) made 8% of the mixed groups "all nearly wrong" with std < 0.1 (10% of
-        the gradient mass): GRPO divided the 0.05 junk price of a SAM span by that std, so a SAM row sat 0.64 below a no-SAM
-        row of the same prompt at equal accuracy (-0.17 for std 0.1-0.2; about 0 above 0.2). With comt.adv_std_floor = f > 0:
+        """Mixed-accuracy groups with a tiny reward std. The judge's partial credit can make a mixed group "all nearly
+        wrong" with a small std, and GRPO then divides the 0.05 junk price of a SAM span by that std, so a SAM row falls far
+        below a no-SAM row of the same prompt at equal accuracy. With comt.adv_std_floor = f > 0:
             adv = (r - mean_r) / f    for mixed-accuracy groups whose unbiased reward std is below f
         Groups with std >= f and uniform-accuracy groups (see _comt_uniform_group_advantage) are untouched, so the right-vs-wrong
-        signal keeps GRPO's scale. f = 0.25 would have moved the natural-image SAM-vs-no-SAM advantage gap from -0.068 to
-        -0.023, f = 0.5 to -0.008. Off unless adv_std_floor > 0."""
+        signal keeps GRPO's scale. Off unless adv_std_floor > 0."""
         try:
             comt_cfg = self.config.get("comt", {})
             f = float(comt_cfg.get("adv_std_floor", 0.0) or 0.0)
@@ -402,7 +398,7 @@ class CoMTTrainerMixin:
             return {}
 
     def _comt_svc_guard(self, batch, metrics):
-        """[CoMT] v2.21 (2026-11-04): grounding-service completeness guard, right before the advantages. The judge records
+        """[CoMT] grounding-service completeness guard, right before the advantages. The judge records
         svc_status per row ("ok" / "failed" / "unknown" = old service without status / "noreq" = no visual spans, nothing
         asked). With comt.svc_strict a failed or unknown row raises here (defence in depth: the judge already raises in
         strict mode), so an incomplete grounding reward can never reach the optimizer update. Off: metrics only."""
@@ -425,7 +421,7 @@ class CoMTTrainerMixin:
         """[tok-adv] Local credit for the visual tokens: the actor's old-log-prob pass scored every span at its START token
         (comt_q_tok: SAM 0.5+0.5*kappa_mask or -1 for junk; gdino kappa_g; gdepth kappa_d; comt_q_tok_type 1/2/3). For each
         prompt group and token type the scores are centred on the group mean and lam * z is ADDED to the advantage at that
-        token, so the policy learns which spans were good without any push on how many to emit. v2 (user, 2026-10-24):
+        token, so the policy learns which spans were good without any push on how many to emit. v2 :
         z is the within-group z-score clipped to +-comt.tok_adv_clip (default 1), so every channel can reach +-lam whatever
         its raw spread (gdino's kappa differences are ~0.03 at the current quality, SAM's junk-vs-grounded ~1);
         comt.tok_adv_standardize=false restores the raw centring lam * (q - mean).
@@ -434,9 +430,9 @@ class CoMTTrainerMixin:
             comt_cfg = self.config.get("comt", {})
             lam = float(comt_cfg.get("tok_adv_coef", 0.0) or 0.0)
             if lam <= 0 or "comt_q_tok" not in batch.batch or "advantages" not in batch.batch:
-                return {}   # (v2.17: tok_junk_pen needs tok_adv_coef > 0 too, since the actor pass only ships comt_q_tok with COMT_TOK_ADV=1)
+                return {}   # (tok_junk_pen needs tok_adv_coef > 0 too, since the actor pass only ships comt_q_tok with COMT_TOK_ADV=1)
             standardize = bool(comt_cfg.get("tok_adv_standardize", True)); clip = float(comt_cfg.get("tok_adv_clip", 1.0) or 1.0)
-            split = bool(comt_cfg.get("sam_split", False))   # [v2.20] SAM split: no SAM z-credit / junk floor; <|sam_start|> gets alpha*A_task + beta*A_use below
+            split = bool(comt_cfg.get("sam_split", False))   # SAM split: no SAM z-credit / junk floor; <|sam_start|> gets alpha*A_task + beta*A_use below
             from comt_rl.grounding_v2 import MATH_LIKE_DOMAINS
             q = batch.batch["comt_q_tok"].float().cpu(); tt = batch.batch["comt_q_tok_type"].cpu()
             adv = batch.batch["advantages"]; n_rows, rl = q.shape
@@ -448,7 +444,7 @@ class CoMTTrainerMixin:
             add = torch.zeros_like(q); stats = {}
             for t, name in ((1, "sam"), (2, "gdino"), (3, "gdepth")):
                 if split and t == 1:
-                    stats["comt/tokadv_n_sam"] = 0.0; stats["comt/tokadv_sum_sam"] = 0.0; continue   # [v2.20] SAM quality is the mask loss's job
+                    stats["comt/tokadv_n_sam"] = 0.0; stats["comt/tokadv_sum_sam"] = 0.0; continue   # SAM quality is the mask loss's job
                 ok = torch.isfinite(q) & (tt == t) & rm & fin.unsqueeze(1)
                 if t in (1, 3):
                     ok &= nat.unsqueeze(1)
@@ -459,7 +455,7 @@ class CoMTTrainerMixin:
                 for g in groups.values():
                     if len(g) < 2:
                         continue
-                    vals = torch.tensor([max(float(q[i, p]), -1.0) for i, p in g]); mu = vals.mean()   # v2.23: -2 (decoded-mask junk) counts as junk (-1) here
+                    vals = torch.tensor([max(float(q[i, p]), -1.0) for i, p in g]); mu = vals.mean()   # -2 (decoded-mask junk) counts as junk (-1) here
                     if float((vals - mu).abs().max()) < 1e-6:
                         continue
                     if standardize:   # [tok-adv v2] z-score within the group and channel, clipped
@@ -470,14 +466,14 @@ class CoMTTrainerMixin:
                         add[i, p] = lam * float(v); n_used += 1
                 stats[f"comt/tokadv_n_{name}"] = float(n_used)
                 stats[f"comt/tokadv_sum_{name}"] = float(add[tt == t].sum())    # net credit per channel: clipping can skew it
-            # [v2.17, 2026-10-31] comt.tok_junk_pen = lam_j > 0: every junk SAM span (ungrounded or duplicate, q = -1 from the actor
+            # comt.tok_junk_pen = lam_j > 0: every junk SAM span (ungrounded or duplicate, q = -1 from the actor
             # pass) gets AT LEAST -lam_j at its start token, in every domain, whatever the group (the z-credit above is relative,
             # so an all-junk group, a lone span or a stem/chart row got nothing). The sequence-level price (lam_j_seq = 0.05 per
             # junk unit) is 20x smaller than the correctness advantage, so junk spans rode along in correct answers; this puts
             # the penalty on the span tokens themselves. Spans the sequence reward does not price (blind-forgiven, low-confidence
             # "unsure", the dup_free duplicates) are exempt: E = raw junk spans - priced junk units, taken from the row's info.
             lam_j = float(comt_cfg.get("tok_junk_pen", 0.0) or 0.0)
-            if lam_j > 0 and not split:   # [v2.20] under the split the only SAM-start price is the duplicate signal below
+            if lam_j > 0 and not split:   # under the split the only SAM-start price is the duplicate signal below
                 cols = {}
                 for k in ("n_sam", "n_empty", "n_grounded", "n_ungrounded", "n_dup_pen"):
                     cols[k] = np.asarray(nt[k], dtype=np.float64) if k in nt else None
@@ -488,7 +484,7 @@ class CoMTTrainerMixin:
                     pos_all = torch.nonzero(junk[i]).flatten().tolist()
                     if not pos_all:
                         continue
-                    # [v2.23] q = -2 marks a span the actor's DECODED mask convicted (duplicate / miss); the reward never saw it, so the
+                    # q = -2 marks a span the actor's DECODED mask convicted (duplicate / miss); the reward never saw it, so the
                     # text-side exemption (blind, unsure, dup_free) does not apply to it: always priced.
                     pos = [p for p in pos_all if float(q[i, p]) > -1.5]; pos_dec = [p for p in pos_all if float(q[i, p]) <= -1.5]
                     ex = 0
@@ -499,7 +495,7 @@ class CoMTTrainerMixin:
                     for p in pos[ex:] + pos_dec:
                         add[i, p] = min(float(add[i, p]), -lam_j); n_j += 1
                 stats["comt/tokjunk_n"] = float(n_j); stats["comt/tokjunk_exempt"] = float(n_ex)
-            # [v2.19, 2026-11-01] comt.tok_pt_pen = lam_pt > 0: every pointer the reward priced as junk (info pt_wrong_idx, text-order
+            # comt.tok_pt_pen = lam_pt > 0: every pointer the reward priced as junk (info pt_wrong_idx, text-order
             # ordinals) gets -lam_pt ADDED at its own <point> token (same additive form as the junk floor above: it replaces a smaller
             # token credit, never a larger penalty), in every domain, so the price for "pointing at nothing" lands on the pointer
             # instead of on the whole response (and on the SAM-span decision it shares the sequence with).
@@ -538,7 +534,7 @@ class CoMTTrainerMixin:
                                 add[i, pos[k]] = float(add[i, pos[k]]) + lam_t; n_tg += 1
                 if lam_pt > 0: stats["comt/tokpt_n"] = float(n_pt)
                 if lam_t > 0: stats["comt/toktgt_n"] = float(n_tg)
-            # [v2.20, 2026-11-03] comt.sam_split: the advantage at every <|sam_start|> becomes alpha * A_task + beta * A_use. A_task is the
+            # comt.sam_split: the advantage at every <|sam_start|> becomes alpha * A_task + beta * A_use. A_task is the
             # row's sequence advantage (after the uniform / std-floor hooks); A_use is the reward's local emission signal: +use_pos at the
             # ordinals in use_pos_idx (grounded, non-duplicate, question-relevant spans, one per expected instance, capped), -use_neg at
             # use_neg_idx (priced duplicate instances), 0 elsewhere (poor mask, blind, unsure, large region, irrelevant: no emission
@@ -578,7 +574,7 @@ class CoMTTrainerMixin:
     def _comt_forced_ids(self, device):
         """Response tokens the span guard forces (excluded from the policy-gradient loss): every pad, the gdino/gdepth/dino
         ends, <point_end>, and <|endoftext|> (the guard's forced stop of a repetition loop; the model's own end token is
-        <|im_end|>). v94 token set (2026-10-22): <|gdino_pad_1..16|>; <|sam_end|> vs <|sam_empty|> is the policy's own
+        <|im_end|>). CoMT token set: <|gdino_pad_1..16|>; <|sam_end|> vs <|sam_empty|> is the policy's own
         choice under COMT_SAM_EMPTY_MODE=choice (both stay in the loss), forced under never (end) / threshold (both).
         Names the tokenizer lacks are skipped, so the same code serves the v92 (20-token) and v94 (27-token) models."""
         if not hasattr(self, "_comt_forced_ids_cache"):

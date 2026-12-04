@@ -47,7 +47,7 @@ logger = get_logger(__name__)
 
 
 def _validate_run_naming(finetuning_args, training_args) -> None:
-    """Fail-fast guardrail against version-name confusion (added 2026-08-22).
+    """Fail-fast guardrail against version-name confusion .
 
     The CoMT versioning convention: the run_name carries EXACTLY ONE leading `v<N>`
     architecture-version token, and that number determines the re-injection line:
@@ -75,7 +75,7 @@ def _validate_run_naming(finetuning_args, training_args) -> None:
     # strip a leading "comt_" prefix so "comt_v70_danative_r64" and "v70_danative_r64" behave identically
     name = run_name[len("comt_"):] if run_name.startswith("comt_") else run_name
 
-    # RL runs live in a SEPARATE naming space (added 2026-09-13): the SFT architecture-line
+    # RL runs live in a SEPARATE naming space: the SFT architecture-line
     # convention below does NOT apply to them. An RL run is `v<gen>-rl-v<base>` (e.g. `v0-rl-v80`):
     # <gen> = RL generation (v0 = first), <base> = the SFT architecture it fine-tunes on top of.
     # We route these to a dedicated check so RL provenance never mixes with the SFT v-line rules.
@@ -121,7 +121,7 @@ def _validate_run_naming(finetuning_args, training_args) -> None:
 
 
 def _validate_rl_run_naming(run_name: str, name: str) -> None:
-    """Naming guard for RL runs (added 2026-09-13), kept separate from the SFT v-line rules.
+    """Naming guard for RL runs , kept separate from the SFT v-line rules.
 
     Convention: `v<gen>-rl-v<base>` (dashes or underscores interchangeable, optional suffix).
         <gen>  = RL generation   (v0 = first RL run)
@@ -262,7 +262,7 @@ def _build_anchor_supervisor(model, tokenizer, finetuning_args, training_args=No
             enable_gist_head=bool(getattr(finetuning_args, "enable_gist_head", False)),
             gdino_token_ids=(
                 _get_token_id_if_present(tokenizer, "<|gdino_start|>"),
-                # 2026-10-22 g16: a tuple of every gdino pad id when the tokenizer has <|gdino_pad_1..N|> (distinct
+                # g16: a tuple of every gdino pad id when the tokenizer has <|gdino_pad_1..N|> (distinct
                 # per-position pads); the single <|gdino_pad|> id otherwise. sam_branch matches pads with _eq_pad().
                 (lambda _ids: _ids[0] if len(_ids) == 1 else (tuple(_ids) if _ids else None))(
                     [i for i in [_get_token_id_if_present(tokenizer, "<|gdino_pad|>")]

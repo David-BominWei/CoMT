@@ -52,7 +52,7 @@ logger = logging.get_logger(__name__)
 
 SAM_START_TOKEN = "<|sam_start|>"
 SAM_END_TOKEN = "<|sam_end|>"
-# v86: closes a SAM span whose probe found nothing. The model chooses it over <|sam_end|>
+# closes a SAM span whose probe found nothing. The model chooses it over <|sam_end|>
 # from the pad hidden states alone -- no projection head runs at inference -- so it keeps its
 # CE label, and every place that treats <|sam_end|> as *the* terminator has to accept it too.
 SAM_EMPTY_TOKEN = "<|sam_empty|>"
@@ -360,7 +360,7 @@ def _maybe_patch_qwen_text_mlp_fallback() -> bool:
 
 
 def _maybe_patch_qwen2_5_vl_rope_index_mask() -> bool:
-    """[q25 port, 2026-11-21] Let Qwen2.5-VL's get_rope_index accept the CoMT 4D additive bottleneck mask.
+    """Let Qwen2.5-VL's get_rope_index accept the CoMT 4D additive bottleneck mask.
 
     Under DeepSpeed the trainer drops the collator's position_ids so the model recomputes mRoPE on-device; the bottleneck
     replaces the 2D attention_mask with a (B, 1, L, L) additive mask. transformers 4.57 Qwen3-VL reduces such a mask to its
@@ -388,7 +388,7 @@ def _maybe_patch_qwen2_5_vl_rope_index_mask() -> bool:
     return True
 
 def _maybe_patch_qwen3_vl_rope_index_mask() -> bool:
-    """[transformers 5, 2026-12-04] Let Qwen3-VL's get_rope_index accept the CoMT 4D additive bottleneck mask.
+    """[transformers 5] Let Qwen3-VL's get_rope_index accept the CoMT 4D additive bottleneck mask.
 
     transformers 4.57 reduced a (B, 1, L, L) attention mask to its diagonal inside Qwen3VLModel.forward before calling
     get_rope_index. transformers 5 passes the mask through unchanged and get_rope_index indexes
@@ -420,13 +420,11 @@ def _maybe_patch_qwen3_vl_rope_index_mask() -> bool:
 
 
 def _maybe_patch_deepspeed_bf16_overflow_skip() -> bool:
-    """[q7b port, 2026-11-22] Skip optimizer steps whose gradients are inf/NaN under DeepSpeed ZeRO-1/2 in bf16.
+    """Skip optimizer steps whose gradients are inf/NaN under DeepSpeed ZeRO-1/2 in bf16.
 
     DeepSpeed (0.16.9, stage_1_and_2.py step()) runs check_overflow() only when `self.dtype == torch.float16`; in bf16 a
-    single non-finite gradient is applied and every weight is NaN from then on. Seen in the Qwen2.5-VL-7B SFT on
-    2026-11-21: grads inf/NaN at optimizer step 155 with a finite loss (3.08); the logged grad_norm was sqrt(2), i.e. two
-    param groups each reporting -1 (DeepSpeed's inf/nan marker); loss 0.0 / TextCE nan for the remaining 245 steps.
-    This wrapper runs the same inf/NaN check for bf16 so DeepSpeed takes its skip path ("OVERFLOW! ... Skipping step",
+    single non-finite gradient is applied and every weight is NaN from then on. This wrapper runs the same inf/NaN check
+    for bf16 so DeepSpeed takes its skip path ("OVERFLOW! ... Skipping step",
     gradients cleared, no update) and logs "[bf16-guard] ..." with a running count. Finite steps are unchanged.
     """
     try:
@@ -1700,7 +1698,7 @@ class CoMTTrainer(Seq2SeqTrainer):
             "dino_start": self._resolve_special_token_id(DINO_START_TOKEN),
             "dino_end": self._resolve_special_token_id(DINO_END_TOKEN),
             "dino_pad": self._resolve_special_token_id(DINO_PAD_TOKEN),
-            # v51: global-gist spans (carriers, not text-to-predict — pad interiors CE-masked).
+            # global-gist spans (carriers, not text-to-predict — pad interiors CE-masked).
             "gdino_start": self._resolve_special_token_id("<|gdino_start|>"),
             "gdino_end": self._resolve_special_token_id("<|gdino_end|>"),
             "gdino_pad": self._resolve_special_token_id("<|gdino_pad|>"),
@@ -1708,7 +1706,7 @@ class CoMTTrainer(Seq2SeqTrainer):
             "gdepth_end": self._resolve_special_token_id("<|gdepth_end|>"),
             "gdepth_pad": self._resolve_special_token_id("<|gdepth_pad|>"),
         }
-        # 2026-10-22 g16: every gdino pad id (single <|gdino_pad|> and/or distinct <|gdino_pad_1..N|>) for CE masking.
+        # g16: every gdino pad id (single <|gdino_pad|> and/or distinct <|gdino_pad_1..N|>) for CE masking.
         cached_ids["gdino_pads"] = tuple(i for i in [cached_ids.get("gdino_pad")]
                                          + [self._resolve_special_token_id(f"<|gdino_pad_{k}|>") for k in range(1, 65)] if i is not None)
         self._anchor_special_token_ids = cached_ids
@@ -1895,7 +1893,7 @@ class CoMTTrainer(Seq2SeqTrainer):
         causal = torch.tril(torch.ones(T, T, device=dev, dtype=torch.bool))  # [T,T] key j <= query i
         # block[b,i,j] = BLOCKED image key j AND query i may not read image
         allow = causal.unsqueeze(0) & ~(is_blocked.unsqueeze(1) & (~can_read).unsqueeze(2))  # [B,T,T]
-        # v73: 50%-sample gating — a random Bernoulli(prob) subset gets the bottleneck; the rest get
+        # 50%-sample gating — a random Bernoulli(prob) subset gets the bottleneck; the rest get
         # PLAIN causal (full image attention) so the model also learns to answer normally. prob=1.0 => v50.
         prob = float(getattr(self.finetuning_args, "bottleneck_prob", 1.0) or 1.0)
         # v73-sched: env-gated TRAPEZOID curriculum for the bottleneck rate — ramp low->peak over the
@@ -1963,7 +1961,7 @@ class CoMTTrainer(Seq2SeqTrainer):
             end_idx += 1
             span_input_ids = seq_input_ids[start_pos : end_pos + 1]
             _pad_hit = (torch.isin(span_input_ids, torch.as_tensor(list(pad_id), device=span_input_ids.device, dtype=span_input_ids.dtype))
-                        if isinstance(pad_id, (tuple, list)) else (span_input_ids == pad_id))   # 2026-10-22 g16: pad-id set
+                        if isinstance(pad_id, (tuple, list)) else (span_input_ids == pad_id))   # g16: pad-id set
             if not torch.any(_pad_hit):
                 continue
 
@@ -1988,7 +1986,7 @@ class CoMTTrainer(Seq2SeqTrainer):
             return labels
 
         token_ids = self._get_anchor_special_token_ids()
-        # 2026-10-22 g16m: the per-object <|depth_*|> span is retired (0 occurrences in the data; the tokens are no longer
+        # g16m: the per-object <|depth_*|> span is retired (0 occurrences in the data; the tokens are no longer
         # added), so only the SAM span is required; the depth mask below runs only when its tokens exist.
         required_tokens = (
             ("sam_start", "sam_end", "sam_pad"),
@@ -2055,7 +2053,7 @@ class CoMTTrainer(Seq2SeqTrainer):
         if vt_id is not None:
             masked_labels[input_ids == vt_id] = IGNORE_INDEX
 
-        # v49p: <point_pad> carriers are injected feature-holders, NOT text to predict — mask
+        # <point_pad> carriers are injected feature-holders, NOT text to predict — mask
         # them from CE like <|visual_token|>. The <point> opener KEEPS CE (real reasoning token
         # the model must emit autoregressively; also the pointer-head query position).
         if bool(getattr(self.finetuning_args, "enable_point_reinjection", False)):
@@ -2065,7 +2063,7 @@ class CoMTTrainer(Seq2SeqTrainer):
             if ppad_id is not None:
                 masked_labels[input_ids == ppad_id] = IGNORE_INDEX
 
-        # v71: <point_end> closes the <point> feature carrier. It is force-injected after <point>
+        # <point_end> closes the <point> feature carrier. It is force-injected after <point>
         # at inference, so we mask its label from CE (like the pads): this DROPS the next-token CE
         # on the <point> hidden (h_point predicts labels[<point_end> pos]) so h_point carries ONLY
         # the pointer-projection loss (no more objective clash / point-drift/loop). The <point>
@@ -2264,7 +2262,7 @@ class CoMTTrainer(Seq2SeqTrainer):
         with self.compute_loss_context_manager():
             loss = self.compute_loss(model, inputs)
 
-        # 2026-10-22: DeepSpeed ZeRO reduces gradients per parameter in backward-hook order and has no
+        # DeepSpeed ZeRO reduces gradients per parameter in backward-hook order and has no
         # find_unused_parameters. A head that receives a gradient on one rank but not on another (the depth heads only
         # on depth rows, the sam_empty null latent only on sam_empty rows, the pointer head only on pointer rows)
         # desynchronizes the reduce and the ranks hang at the first optimizer step (seen in practice: both ranks stuck in
@@ -2306,7 +2304,7 @@ class CoMTTrainer(Seq2SeqTrainer):
             existing_param_ids = {id(p) for group in self.optimizer.param_groups for p in group["params"]}
             new_params = [p for p in anchor_params if id(p) not in existing_param_ids]
             if new_params:
-                _alr = float(os.environ.get("COMT_ANCHOR_LR", self.args.learning_rate))   # 2026-10-22: heads may use their own lr
+                _alr = float(os.environ.get("COMT_ANCHOR_LR", self.args.learning_rate))   # heads may use their own lr
                 self.optimizer.add_param_group({"params": new_params, "lr": _alr})
         return self.optimizer
 
@@ -2406,7 +2404,7 @@ class CoMTTrainer(Seq2SeqTrainer):
         # v50 HARD attention-topology bottleneck: replace the 2D mask with a 4D additive mask so
         # reasoning/answer TEXT cannot attend to raw image tokens (only gist + glimpse tokens read image).
         if bool(getattr(self.finetuning_args, "enable_bottleneck_mask", False)) and model_inputs.get("input_ids") is not None:
-            _bm = self._build_bottleneck_mask(model_inputs["input_ids"], dtype=next(model.parameters()).dtype)  # 2026-10-22: SDPA needs the additive mask in the query dtype (DeepSpeed bf16 has no autocast to hide an fp32 mask)
+            _bm = self._build_bottleneck_mask(model_inputs["input_ids"], dtype=next(model.parameters()).dtype)  # SDPA needs the additive mask in the query dtype (DeepSpeed bf16 has no autocast to hide an fp32 mask)
             if _bm is not None:
                 model_inputs["attention_mask"] = _bm
                 if not getattr(self, "_bneck_logged", False):
@@ -2938,7 +2936,7 @@ class CoMTTrainer(Seq2SeqTrainer):
             _sam_pad_id = _anchor_ids.get("sam_pad")
             _depth_pad_id = _anchor_ids.get("depth_pad")
             _dino_pad_id = _anchor_ids.get("dino_pad")
-            # v53: gist channels are now CARRIER-reinjected too (data appends <|visual_token|> after
+            # gist channels are now CARRIER-reinjected too (data appends <|visual_token|> after
             # each <gdino>/<gdepth> span). Include their pads in the 1:1 pad->carrier mapping.
             _carrier_all_channels = bool(getattr(self.finetuning_args, "carrier_reinject_all_channels", False))
             _gdino_pad_id_c = _anchor_ids.get("gdino_pad") if _carrier_all_channels else None
@@ -2992,7 +2990,7 @@ class CoMTTrainer(Seq2SeqTrainer):
                     v34_idx.append((_car_pos[:_n].to(v34_flat.device) + _b * T34))
                     v34_val.append(_feat.to(device=v34_flat.device, dtype=v34_flat.dtype))
 
-            # v49p: inline point re-injection — fill <point_pad> carriers with the REFERENCED
+            # inline point re-injection — fill <point_pad> carriers with the REFERENCED
             # SAM anchor's pass-1 hidden (pointer-target mapping), appended to the same index_put.
             if bool(getattr(self.finetuning_args, "enable_point_reinjection", False)) and not _v70_blind:
                 _pt_idx, _pt_val = self._build_point_carrier_pairs(
@@ -3011,7 +3009,7 @@ class CoMTTrainer(Seq2SeqTrainer):
             # hiddens back into their OWN positions so gist still influences the answer here.
             _gdino_pad_id = _anchor_ids.get("gdino_pad")
             _gdepth_pad_id = _anchor_ids.get("gdepth_pad")
-            # v53: when gist is carrier-reinjected, SKIP self-injection (the pads' hiddens now flow
+            # when gist is carrier-reinjected, SKIP self-injection (the pads' hiddens now flow
             # into their <|visual_token|> carriers above, so self-inject would double-count).
             # v70 (COMT_V70_NO_REINJECT): NO <|visual_token|> carriers, but the image-blind student MUST
             # still SEE the image THROUGH the grounding tokens. Self-inject EVERY grounding pad's pass-1
