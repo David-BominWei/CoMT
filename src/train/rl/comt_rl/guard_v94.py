@@ -14,7 +14,7 @@ spans, <|sam_empty|> on the 2,953 empty spans); COMT_SAM_EMPTY_MODE selects how 
 why checkpoint-600 "chose" empty 97% of the time there.)
 Outside a span every pad / end / <|sam_empty|> / <point_end> is banned; <point> is always followed by a forced <point_end>;
 span cap COMT_MAX_SPANS (32, was 20); <point> budget 24; EOS banned right after a span closes; gated no-repeat n-gram and
-repetition-loop stop as in guard.py. COMT_GUARD_RL=1 = rollout mode (no soft bans, no repetition blocker, loop stop on).
+repetition-loop stop. COMT_GUARD_RL=1 = rollout mode (no soft bans, no repetition blocker, loop stop on).
 Pads, <|gdino_end|>, <|gdepth_end|> and <point_end> are forced, so the RL actor must exclude them from the policy-gradient
 loss (ray_trainer._comt_forced_ids); every <|X_start|> and, in choice mode, <|sam_end|> / <|sam_empty|> stay in the loss.
 Usage: logits_processors=["comt_rl.guard_v94:CoMTSpanGuardV94"] (comt_rl installed with src/train/rl).
