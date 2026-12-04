@@ -1,50 +1,88 @@
-"""Check that every file the CoMT SFT warm-up reads is present for every row of the data.
+"""Check that every file the CoMT SFT warm-up reads is present and readable for the rows that use it.
 
   python scripts/check_sft_caches.py <COMT_SFT_DATA> [dataset json, default comt_v95_depthall.json]
 
-Exits with status 1 and lists what is missing. A missing file would otherwise turn its loss term into 0 for that
-image. The two dense field caches are built by scripts/build_sft_caches.py.
+A file is required where the trace uses it, with the same rules as the scripts that write it:
+  images, v80_dino_field             every image
+  v95_global_gist                    images of rows with a global block (<|gdino_start|> or <|gdepth_start|>)
+  v95_depth_field                    images of rows with a depth block (<|gdepth_start|>), as in build_sft_caches.py
+  sam_masks and the per-object       rows with a SAM mask file (sam3_precomputed_masks_file)
+  depth / DINOv2 targets
+Every .npz is opened and must hold its arrays, so truncated or damaged files are caught too.
+Exits with status 1 and lists what is missing or unreadable. A missing file would otherwise turn its loss term into 0
+for that image. The two dense field caches are built by scripts/build_sft_caches.py.
 """
 import hashlib
 import json
 import os
 import sys
+import zipfile
 
 
 def key(rel):
     return hashlib.md5(rel.encode()).hexdigest()[:16]
 
 
-def ok(path):
-    return os.path.isfile(path) and os.path.getsize(path) > 0
+def problem(path, arrays):
+    """None if the file is fine, else a short reason. arrays: names an .npz must hold."""
+    if not os.path.isfile(path):
+        return "missing"
+    if os.path.getsize(path) == 0:
+        return "empty"
+    if path.endswith(".npz"):
+        try:
+            with zipfile.ZipFile(path) as z:
+                names = {n[:-4] for n in z.namelist() if n.endswith(".npy")}
+        except (zipfile.BadZipFile, OSError):
+            return "unreadable"
+        lost = [a for a in arrays if a not in names]
+        if lost:
+            return "no " + ", ".join(lost)
+    return None
 
 
 def main():
     root = os.path.abspath(sys.argv[1])
     name = sys.argv[2] if len(sys.argv) > 2 else "comt_v95_depthall.json"
     rows = json.load(open(os.path.join(root, name)))
-    images = sorted({im for r in rows for im in (r["image"] if isinstance(r["image"], list) else [r["image"]])})
-    masks = sorted({r["sam3_precomputed_masks_file"] for r in rows if r.get("sam3_precomputed_masks_file")})
 
-    checks = {  # cache -> the files it must hold
-        "images": [os.path.join(root, im) for im in images],
-        "sam_masks": [os.path.join(root, m) for m in masks],
-        "sam_masks/sam3_1per_mask_depth": [os.path.join(root, "sam_masks/sam3_1per_mask_depth", os.path.basename(m)) for m in masks],
-        "sam_masks/sam3_1per_mask_dino": [os.path.join(root, "sam_masks/sam3_1per_mask_dino", os.path.basename(m)) for m in masks],
-        "v95_global_gist": [os.path.join(root, "v95_global_gist", key(im) + ".npz") for im in images],
-        "v95_depth_field": [os.path.join(root, "v95_depth_field", key(im) + ".npz") for im in images],
-        "v80_dino_field": [os.path.join(root, "v80_dino_field", key(im) + ".npz") for im in images],
+    need_global, need_depth, masks = {}, {}, set()
+    for r in rows:
+        text = "".join(c["value"] for c in r["conversations"])
+        dep = "<|gdepth_start|>" in text
+        glob = dep or "<|gdino_start|>" in text
+        for im in r["image"] if isinstance(r["image"], list) else [r["image"]]:
+            need_global[im] = need_global.get(im, False) or glob
+            need_depth[im] = need_depth.get(im, False) or dep
+        if r.get("sam3_precomputed_masks_file"):
+            masks.add(r["sam3_precomputed_masks_file"])
+    images, masks = sorted(need_global), sorted(masks)
+
+    J = os.path.join
+    checks = {  # cache -> ([files], arrays each .npz must hold)
+        "images": ([J(root, im) for im in images], ()),
+        "v80_dino_field": ([J(root, "v80_dino_field", key(im) + ".npz") for im in images], ("field", "grid")),
+        "v95_global_gist": ([J(root, "v95_global_gist", key(im) + ".npz") for im in images if need_global[im]],
+                            ("gdino", "gdepth_map")),
+        "v95_depth_field": ([J(root, "v95_depth_field", key(im) + ".npz") for im in images if need_depth[im]],
+                            ("field", "grid", "levels")),
+        "sam_masks": ([J(root, m) for m in masks], ()),
+        "sam_masks/sam3_1per_mask_depth": ([J(root, "sam_masks/sam3_1per_mask_depth", os.path.basename(m)) for m in masks],
+                                           ("object_depths",)),
+        "sam_masks/sam3_1per_mask_dino": ([J(root, "sam_masks/sam3_1per_mask_dino", os.path.basename(m)) for m in masks],
+                                          ("object_dino",)),
     }
     bad = False
-    for cache, files in checks.items():
-        missing = [f for f in files if not ok(f)]
-        print(f"{cache:34s} {len(files) - len(missing):6d} / {len(files):6d}" + ("" if not missing else f"   MISSING {len(missing)}"))
-        for f in missing[:5]:
-            print(f"    {os.path.relpath(f, root)}")
-        bad |= bool(missing)
+    for cache, (files, arrays) in checks.items():
+        found = [(f, problem(f, arrays)) for f in files]
+        found = [(f, p) for f, p in found if p]
+        print(f"{cache:34s} {len(files) - len(found):6d} / {len(files):6d}" + ("" if not found else f"   BAD {len(found)}"))
+        for f, p in found[:5]:
+            print(f"    {os.path.relpath(f, root)}  ({p})")
+        bad |= bool(found)
     if bad:
-        print("Some training files are missing or empty. Run scripts/prepare_data.py sft and scripts/build_sft_caches.py "
-              "(see docs/Data.md).", file=sys.stderr)
+        print("Some training files are missing or unreadable. Run scripts/prepare_data.py sft and "
+              "scripts/build_sft_caches.py (see docs/Data.md).", file=sys.stderr)
         sys.exit(1)
     print(f"all files present for {len(rows)} rows and {len(images)} images")
 

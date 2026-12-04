@@ -35,8 +35,8 @@ images and the frozen experts, so `scripts/build_sft_caches.py` rebuilds them ex
 COMT_TEACHERS_DIR=weights CUDA_VISIBLE_DEVICES=0 python scripts/build_sft_caches.py data/sft
 ```
 
-The SFT launcher checks before it starts that every image, mask and cache file of the data is present
-(`scripts/check_sft_caches.py`), and stops with a list of what is missing.
+The SFT launcher checks before it starts that every image, mask and cache file the data uses is present and readable
+(`scripts/check_sft_caches.py`), and stops with a list of what is missing or damaged.
 
 The per-image caches are named `md5(image path relative to COMT_SFT_DATA)[:16]`. The launcher passes
 `cache_key_root=$COMT_SFT_DATA` so that the names match.
@@ -45,7 +45,7 @@ The per-image caches are named `md5(image path relative to COMT_SFT_DATA)[:16]`.
 
 ```
 vero_subset_nojudge_v3mi_{train,val_small}.verl.jsonl   CoMT RL (single- and multi-image prompts)
-vero_subset_nojudge_v2_{train,val_small}.verl.jsonl     text-only RL teacher (single-image prompts only)
+vero_subset_nojudge_v2_{train,val_small}.verl.jsonl     text-only RL teacher (the original Vero subset, without the multi-image rows v3mi adds)
 images/
 ```
 

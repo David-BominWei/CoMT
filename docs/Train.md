@@ -48,7 +48,7 @@ GPUS=0,1,2,3 COMT_SFT_DATA=data/sft COMT_TEACHERS_DIR=weights COMT_OUTPUT_DIR=ou
 
 ### 2. Text-only RL teacher
 
-GSPO with dynamic sampling and a small KL penalty (0.001) from Qwen3-VL-4B-Instruct on single-image prompts. The config
+GSPO with dynamic sampling and a small KL penalty (0.001) from Qwen3-VL-4B-Instruct on the v2 data (the original Vero subset). The config
 runs 600 steps at a constant learning rate. Step 250 is the teacher, so the run can stop there.
 
 ```bash

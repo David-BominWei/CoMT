@@ -6,7 +6,8 @@ launchers read.
 
 The SFT per-image caches are keyed by md5(path relative to COMT_SFT_DATA)[:16]; the two dense field caches
 (v95_depth_field, v80_dino_field) are not in the release and are built from the images (src/train/sft/README.md).
-The teacher's v2 files are the v3mi rows without the multi-image rows. Needs `datasets` (pip install datasets).
+The teacher's v2 files are the original Vero subset: the v3mi rows without the multi-image rows CoMT adds
+(extra_info.multi_image), which v3mi adds to raise the share of multi-image prompts. Needs `datasets` (pip install datasets).
 """
 import argparse
 import hashlib
@@ -86,13 +87,13 @@ def prepare_rl(out, repo):
             rec = {"id": r["id"], "data_source": r["data_source"], "prompt": r["prompt"], "images": r["image_relpaths"],
                    "ability": r["ability"], "reward_model": r["reward_model"], "extra_info": e}
             v3.append(rec)
-            if not e.get("multi_image"):
+            if not e.get("multi_image"):   # rows CoMT added to v3mi
                 v2.append(rec)
         for tag, recs in (("v3mi", v3), ("v2", v2)):
             with open(os.path.join(out, f"vero_subset_nojudge_{tag}_{name}.verl.jsonl"), "w") as f:
                 for rec in recs:
                     f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        print(f"{out}: {split} {len(v3)} rows ({len(v2)} single-image)")
+        print(f"{out}: {split} {len(v3)} v3mi rows, {len(v2)} v2 rows")
 
 
 def main():

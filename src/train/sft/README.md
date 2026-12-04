@@ -28,5 +28,5 @@ The per-image caches are keyed by `md5(path of the image relative to COMT_SFT_DA
 original host's caches were keyed. The two field caches are deterministic functions of the images and the frozen
 experts (Depth-Anything-V2-Large levels 4/11/17/23 at 518 px, L2-normalised per patch; dinov2-with-registers-large):
 `COMT_TEACHERS_DIR=<weights> python scripts/build_sft_caches.py <COMT_SFT_DATA>` builds both (one GPU, about 40 min, can be
-sharded). The launcher checks that every image, mask and cache file is present before it starts
-(`scripts/check_sft_caches.py`) and stops with a list of what is missing.
+sharded). The launcher checks that every image, mask and cache file the data uses is present and readable before it starts
+(`scripts/check_sft_caches.py`) and stops with a list of what is missing or damaged.
