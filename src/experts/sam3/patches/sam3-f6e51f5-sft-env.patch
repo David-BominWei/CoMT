@@ -1,0 +1,52 @@
+diff --git a/sam3/model/decoder.py b/sam3/model/decoder.py
+index 7a204be..df75330 100644
+--- a/sam3/model/decoder.py
++++ b/sam3/model/decoder.py
+@@ -69,6 +69,8 @@ class TransformerDecoderLayer(nn.Module):
+ 
+     def forward_ffn(self, tgt):
+         with torch.amp.autocast(device_type="cuda", enabled=False):
++            if tgt.dtype != self.linear1.weight.dtype:
++                tgt = tgt.to(self.linear1.weight.dtype)
+             tgt2 = self.linear2(self.dropout3(self.activation(self.linear1(tgt))))
+         tgt = tgt + self.dropout4(tgt2)
+         tgt = self.norm3(tgt)
+@@ -129,7 +131,16 @@ class TransformerDecoderLayer(nn.Module):
+                 )
+ 
+             q = k = self.with_pos_embed(tgt_o2o, tgt_query_pos_o2o)
+-            tgt2 = self.self_attn(q, k, tgt_o2o, attn_mask=self_attn_mask)[0]
++            # We never consume attention weights here. Disabling them lets
++            # PyTorch use the SDPA fast path instead of the legacy batched-GEMM
++            # implementation that has been unstable on this environment.
++            tgt2 = self.self_attn(
++                q,
++                k,
++                tgt_o2o,
++                attn_mask=self_attn_mask,
++                need_weights=False,
++            )[0]
+             tgt_o2o = tgt_o2o + self.dropout2(tgt2)
+             if dac:
+                 if not dac_use_selfatt_ln:
+@@ -147,6 +158,7 @@ class TransformerDecoderLayer(nn.Module):
+                 memory_text,
+                 memory_text,
+                 key_padding_mask=text_attention_mask,
++                need_weights=False,
+             )[0]
+             tgt = tgt + self.catext_dropout(tgt2)
+             tgt = self.catext_norm(tgt)
+diff --git a/sam3/model/model_misc.py b/sam3/model/model_misc.py
+index d961461..f9a7581 100644
+--- a/sam3/model/model_misc.py
++++ b/sam3/model/model_misc.py
+@@ -83,7 +83,7 @@ class DotProductScoring(torch.nn.Module):
+         proj_hs = self.hs_proj(hs)  # (num_layer, bs, num_query, d_proj)
+ 
+         # finally, get dot-product scores of shape (num_layer, bs, num_query, 1)
+-        scores = torch.matmul(proj_hs, proj_pooled_prompt.unsqueeze(-1))
++        scores = (proj_hs * proj_pooled_prompt.unsqueeze(0).unsqueeze(2)).sum(dim=-1, keepdim=True)
+         scores *= self.scale
+ 
+         # clamp scores to a max value to avoid numerical issues in loss or matcher

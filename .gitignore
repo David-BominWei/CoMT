@@ -1,0 +1,18 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.eggs/
+# run outputs
+outputs/
+wandb/
+*.log
+
+# local setup directories from the guides (repo root only)
+/envs/
+/weights/
+/data/
+/out/
+/eval_out/
+.env

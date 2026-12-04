@@ -1,0 +1,93 @@
+# Vero baseline (GSPO + task-routed rewards + LLM judge) on Qwen3-VL-4B-Thinking,
+# scaled from vero/vero-rl/examples/model_runs/config/gspo_qwen3vl.yaml to 8x RTX 6000 Ada (48GB, PCIe).
+# Deviations from the paper recipe are marked [CHANGED].
+# Shared by the Vero (GSPO) and DAPO baselines: data, model, reward, lengths, batch, trainer.
+# Not a primary config (primary configs set hydra.searchpath): use vero_teacher / comt_rl1 / comt_rl2.
+defaults:
+  - vero_base
+  - _self_
+
+data:
+  train_files: "${oc.env:TRAIN_FILES}"
+  val_files: "${oc.env:VAL_FILES}"
+  image_root: "${oc.env:IMAGE_ROOT}"
+  train_batch_size: ${oc.decode:${oc.env:TRAIN_BATCH_SIZE,32}}  # [CHANGED] paper: 256
+  val_batch_size: ${oc.decode:${oc.env:VAL_BATCH_SIZE,256}}  # 512 at once OOMed vLLM image merging on 4 GPUs
+  max_pixels: 2359296        # [CHANGED] 1536x1536 (~2.3K visual tokens); paper: 16.7M for Qwen3-VL
+  max_prompt_length: 4096    # [CHANGED] paper: 18432
+  max_response_length: 12288  # [CHANGED 2026-10-23] 8192 -> 12288 (paper 18432): R_task gives math-like prompts an 8K free budget and its -1 ramp ends at the cap
+  filter_overlong_prompts: true
+  normalize_bbox_to_1000: true  # Qwen3-VL uses 0-1000 relative coords (as in gspo_qwen3vl.yaml)
+  # [CHANGED] upstream shared config names this domain "visual_alignment", which does not exist in
+  # Vero-600k (ability=captioning_IF), so upstream silently drops the whole captioning/IF category.
+  # [CHANGED] LLM-judge rows (captioning + judge-scored IF) removed; captioning_IF keeps only the 1,364 rule-verified
+  # instruction-following samples, at half weight (~9% of each batch) so 200 steps stay under one epoch of them.
+  per_batch_domain_weights: "chart_ocr:1,knowledge_recognition:1,spatial_action:1,counting_grounding_search:1,stem:1,captioning_IF:0.5"
+
+actor_rollout_ref:
+  model:
+    # Qwen3-VL-4B-Thinking with a chat template that does NOT prefill "<think>\n", so the policy emits
+    # "<think>...</think><answer>...</answer>" itself as Vero's format reward requires
+    # (same trick as Vero's Qwen3.5 "*-nothinkchattemplate" models).
+    path: "${oc.env:MODEL_PATH}"
+    use_fused_kernels: true  # avoid materializing [tokens x 151k] logits on 48GB cards
+  actor:
+    ppo_mini_batch_size: ${oc.decode:${oc.env:PPO_MINI_BATCH_SIZE,16}}  # 2 updates/step, as in paper (256/128)
+    checkpoint:
+      # hf_model: HF-format weights next to each checkpoint, served directly by the lite eval
+      save_contents: ['model', 'optimizer', 'extra', 'hf_model']
+      load_contents: ['model', 'optimizer', 'extra']
+    # 2026-11-08: PPO_MAX_TOKEN_LEN env (default 20480 = unchanged) lets a run that shares its GPU with the grounding service use smaller micro-batches
+    ppo_max_token_len_per_gpu: ${oc.decode:${oc.env:PPO_MAX_TOKEN_LEN,20480}}  # >prompt+response: fewer FSDP all-gathers over PCIe; 24576 peaked at 46.8 of 47.5 GiB
+    fsdp_config:
+      # 4B fits without CPU offload (~8GB/GPU params+grads+Adam under FSDP-8); set true for 8B on 48GB cards
+      param_offload: ${oc.decode:${oc.env:ACTOR_OFFLOAD,false}}
+      optimizer_offload: ${oc.decode:${oc.env:ACTOR_OFFLOAD,false}}
+  rollout:
+    # 4B actor stays on GPU: ~8GB/GPU on 8 GPUs (use 0.7), ~16GB/GPU on 4 GPUs (use 0.55, else vLLM OOMs)
+    gpu_memory_utilization: ${oc.decode:${oc.env:ROLLOUT_GPU_UTIL,0.7}}
+    max_num_batched_tokens: 16384
+    log_prob_max_token_len_per_gpu: ${oc.decode:${oc.env:LOGP_MAX_TOKEN_LEN,32768}}
+  ref:
+    log_prob_max_token_len_per_gpu: ${oc.decode:${oc.env:LOGP_MAX_TOKEN_LEN,32768}}
+
+critic:
+  ppo_max_token_len_per_gpu: 16384
+  forward_max_token_len_per_gpu: 16384
+
+reward_model:
+  forward_max_token_len_per_gpu: 16384
+  reward_kwargs:
+    max_resp_len: 12288  # must equal data.max_response_length
+    # [CHANGED 2026-10-23] R_task = 0.8c + 0.2f - ell_d(L), one length term per prompt domain (user decision):
+    #   ell_d(L) = min(1, (L - B_d)+ / ramp); B_other = 4096 (-1 reached at 8192), B_math = 8192 for the math-like
+    #   abilities stem and chart_ocr (-1 reached at the 12288 cap). A response that did not finish cleanly (hit the
+    #   cap, guard-forced stop, legacy/tool token) scores the flat unfinished_reward (-1.5) instead of 0.8c + 0.2f - ell.
+    #   Replaces the DAPO soft overlong buffer (4096, -1 at the old 8K cap) + truncation_penalty 0.5 (total -1.5);
+    #   both are ignored by the judge while length_penalty_cfg.enable is true. Both baselines (Vero, CoMT) share it.
+    length_penalty_cfg:
+      enable: true
+      budget_other: 4096
+      budget_math: 8192
+      ramp: 4096
+      math_abilities: [stem, chart_ocr]
+      unfinished_reward: -1.5   # [2026-10-23 v2.10] = the floor of a finished response (0.8c+0.3f-1 with junk -0.5): unfinished never pays
+      format_bonus: 0.1         # [2026-10-23 v2.11] format is a separate term: R_task = 0.8c + 0.3f - ell (0.2 from the scorer + 0.1 here)
+      log: true
+    truncation_penalty: 0.0
+    overlong_buffer_cfg:
+      enable: false
+      len: 4096
+      penalty_factor: 1.0
+      log: true
+    llm_judge_kwargs:
+      timeout: 600  # upstream 150s; on timeout the sample silently gets judge score 0
+
+trainer:
+  project_name: "comt_baselines"
+  logger: ["console", "wandb"]
+  total_training_steps: ${oc.decode:${oc.env:TOTAL_STEPS,200}}  # [CHANGED] paper: 4000
+  save_freq: 50   # checkpoints at 50/100/150/200 (all kept) for lite eval (~56GB each incl. optimizer + HF)
+  test_freq: 40   # in-training validation (816 prompts) costs ~20 min on 4 GPUs
+  val_before_train: true
+  max_actor_ckpt_to_keep: null

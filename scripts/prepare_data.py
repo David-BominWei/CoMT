@@ -1,0 +1,109 @@
+"""Materialise the released training data (HF dataset Deiweiwei/CoMT-training-data) into the directories the
+launchers read.
+
+  python scripts/prepare_data.py sft <COMT_SFT_DATA>     comt_v95_depthall.json, images/, sam_masks/, v95_global_gist/
+  python scripts/prepare_data.py rl  <COMT_DATA_DIR>     vero_subset_nojudge_{v3mi,v2}_{train,val_small}.verl.jsonl, images/
+
+The SFT per-image caches are keyed by md5(path relative to COMT_SFT_DATA)[:16]; the two dense field caches
+(v95_depth_field, v80_dino_field) are not in the release and are built from the images (src/train/sft/README.md).
+The teacher's v2 files are the v3mi rows without the multi-image rows. Needs `datasets` (pip install datasets).
+"""
+import argparse
+import hashlib
+import json
+import os
+
+import numpy as np
+from datasets import Image, Sequence, load_dataset
+
+REPO = "Deiweiwei/CoMT-training-data"
+
+
+def write(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+def raw_images(ds):
+    """Decode nothing: the stored bytes are the original image files."""
+    return ds.cast_column("images", Sequence(Image(decode=False)))
+
+
+def prepare_sft(out, repo):
+    ds = raw_images(load_dataset(repo, "sft", split="train"))
+    rows, written = [], set()
+    for sub in ("sam3_1per_mask_depth", "sam3_1per_mask_dino"):
+        os.makedirs(os.path.join(out, "sam_masks", sub), exist_ok=True)
+    gist_dir = os.path.join(out, "v95_global_gist")
+    os.makedirs(gist_dir, exist_ok=True)
+    n = 0
+    for r in ds:
+        for i, (rel, img) in enumerate(zip(r["image_relpaths"], r["images"])):
+            if rel not in written:
+                write(os.path.join(out, rel), img["bytes"])
+                written.add(rel)
+                if r["gdino"] is not None and r["gdino"][i] is not None:  # per-image global targets
+                    key = hashlib.md5(rel.encode()).hexdigest()[:16]
+                    np.savez_compressed(os.path.join(gist_dir, f"{key}.npz"), gdino=np.asarray(r["gdino"][i], np.float32),
+                                        gdepth_map=np.asarray(r["gdepth_map"][i], np.float32), image=np.array(rel))
+                    n += 1
+        row = {"id": r["id"], "image": r["image_relpaths"], "conversations": r["conversations"], "category": r["category"]}
+        if r["tool_usage_label"] is not None:
+            row["tool_usage_label"] = r["tool_usage_label"]
+        for k in ("sam3_prompts", "sam3_segmentation_prompts", "sam3_exact_tokens_per_seg", "v49_pointer_tag_idx"):
+            if r[k] is not None:
+                row[k] = r[k]
+        if r["sam3_masks"] is not None:
+            rel = f"sam_masks/{r['id']}.npz"
+            write(os.path.join(out, rel), r["sam3_masks"])
+            row["sam3_precomputed_masks_file"] = rel
+            if r["object_depths"] is not None:
+                np.savez(os.path.join(out, "sam_masks", "sam3_1per_mask_depth", f"{r['id']}.npz"),
+                         object_depths=np.asarray(r["object_depths"], np.float32))
+            if r["object_dino"] is not None:
+                np.savez(os.path.join(out, "sam_masks", "sam3_1per_mask_dino", f"{r['id']}.npz"),
+                         object_dino=np.asarray(r["object_dino"], np.float32))
+        rows.append(row)
+    with open(os.path.join(out, "comt_v95_depthall.json"), "w") as f:
+        json.dump(rows, f, ensure_ascii=False)
+    print(f"{out}: {len(rows)} rows, {len(written)} images, {n} global gists")
+
+
+def prepare_rl(out, repo):
+    for split, name in (("train", "train"), ("val", "val_small")):
+        ds = raw_images(load_dataset(repo, "rl", split=split))
+        v3, v2 = [], []
+        for r in ds:
+            for rel, img in zip(r["image_relpaths"], r["images"]):
+                p = os.path.join(out, rel)
+                if not os.path.exists(p):
+                    write(p, img["bytes"])
+            # Vero's extra_info (the id repeated, nulls kept) plus the multi-image fields on multi-image rows only
+            e = {"id": r["id"], **{k: r["extra_info"][k] for k in ("split", "index", "question", "answer", "reward_type", "tolerance")}}
+            if r["extra_info"]["multi_image"]:
+                e.update({k: r["extra_info"][k] for k in ("multi_image", "n_images", "template", "source_ids", "target_image_index")})
+            rec = {"id": r["id"], "data_source": r["data_source"], "prompt": r["prompt"], "images": r["image_relpaths"],
+                   "ability": r["ability"], "reward_model": r["reward_model"], "extra_info": e}
+            v3.append(rec)
+            if not e.get("multi_image"):
+                v2.append(rec)
+        for tag, recs in (("v3mi", v3), ("v2", v2)):
+            with open(os.path.join(out, f"vero_subset_nojudge_{tag}_{name}.verl.jsonl"), "w") as f:
+                for rec in recs:
+                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        print(f"{out}: {split} {len(v3)} rows ({len(v2)} single-image)")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("part", choices=["sft", "rl"])
+    ap.add_argument("out")
+    ap.add_argument("--repo", default=REPO, help="dataset repo id or a local path with the same configs")
+    a = ap.parse_args()
+    os.makedirs(a.out, exist_ok=True)
+    (prepare_sft if a.part == "sft" else prepare_rl)(a.out, a.repo)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,6 @@
+<svg viewBox="0 0 64 42" xmlns="http://www.w3.org/2000/svg" fill="none" stroke-width="6">
+<defs><clipPath id="klogo"><rect x="29.9" y="5.1" width="13" height="14"/></clipPath></defs>
+<rect x="4" y="6" width="34" height="24" rx="12" stroke="#5b6c7b"/>
+<rect x="26" y="12" width="34" height="24" rx="12" stroke="#e8b10c"/>
+<g clip-path="url(#klogo)"><rect x="4" y="6" width="34" height="24" rx="12" stroke="#5b6c7b"/></g>
+</svg>

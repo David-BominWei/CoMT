@@ -1,0 +1,28 @@
+# Stage 4: CoMT RL-2, 50 steps from the RL-1 step-100 weights and heads (experiment COMTV96_opd_decay_from_s100).
+# Cumulative step 150 = the best checkpoint. Run: PHASE=rl2 scripts/train_comt_stage2_rl.sh
+# Same as RL-1 except: a fresh optimizer from the step-100 weights, bf16, and the OPD coefficient decays linearly
+# 0.1 -> 0.005 over 50 steps.
+defaults:
+  - comt_base
+  - _self_
+
+hydra:
+  searchpath:
+    - pkg://verl.trainer.config
+
+actor_rollout_ref:
+  actor:
+    dtype: bfloat16
+  ref:
+    dtype: bfloat16
+  rollout:
+    dtype: bfloat16
+
+comt:
+  opd:
+    hold_steps: 0
+    decay_steps: 50
+    floor_coef: 0.005
+
+trainer:
+  total_training_steps: 50
