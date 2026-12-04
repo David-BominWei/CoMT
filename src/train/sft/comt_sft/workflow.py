@@ -46,109 +46,6 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
-def _validate_run_naming(finetuning_args, training_args) -> None:
-    """Fail-fast guardrail against version-name confusion .
-
-    The CoMT versioning convention: the run_name carries EXACTLY ONE leading `v<N>`
-    architecture-version token, and that number determines the re-injection line:
-        * v70 and above  -> NO re-injection  (2-forward / bottleneck line)
-        * below v70      -> re-injection ON  (carrier/v34 hidden-inject line)
-    Component provenance (a depth encoder, a pointer head, etc.) must be described by
-    NAME, never by embedding a second `v<M>` token -- e.g. `v70_danative`, NOT
-    `v70_v64depth` (which reads as if the whole model were v64 = a re-injection model).
-
-    This function refuses to start training when the run_name violates the convention,
-    so a mislabelled checkpoint can never be produced again. Bypass (not recommended):
-    set env COMT_SKIP_NAME_CHECK=1.
-    """
-    import os
-    import re
-
-    if os.environ.get("COMT_SKIP_NAME_CHECK", "") == "1":
-        return
-
-    run_name = (getattr(training_args, "run_name", None)
-                or os.path.basename(str(getattr(training_args, "output_dir", "") or "").rstrip("/")))
-    if not run_name:
-        return  # nothing to check
-
-    # strip a leading "comt_" prefix so "comt_v70_danative_r64" and "v70_danative_r64" behave identically
-    name = run_name[len("comt_"):] if run_name.startswith("comt_") else run_name
-
-    # RL runs live in a SEPARATE naming space: the SFT architecture-line
-    # convention below does NOT apply to them. An RL run is `v<gen>-rl-v<base>` (e.g. `v0-rl-v80`):
-    # <gen> = RL generation (v0 = first), <base> = the SFT architecture it fine-tunes on top of.
-    # We route these to a dedicated check so RL provenance never mixes with the SFT v-line rules.
-    is_rl = bool(getattr(finetuning_args, "rl_enable", False)) or (
-        re.search(r"(?<![A-Za-z0-9])rl(?![A-Za-z0-9])", name) is not None
-    )
-    if is_rl:
-        _validate_rl_run_naming(run_name, name)
-        return
-
-    # every architecture-version token: a 'v' followed by digits (optional letter suffix like v54b).
-    # NB: "r64" / "_64" do NOT match (must start with 'v'), so LoRA-rank suffixes are safe.
-    vtokens = re.findall(r"(?<![A-Za-z0-9])v(\d+)[a-z]?", name)
-    if not vtokens:
-        return  # non-versioned run name (smoke/ablation) -> skip
-
-    # RULE 1: at most one architecture-version token in the name.
-    if len(vtokens) > 1:
-        raise ValueError(
-            f"[CoMT naming guard] run_name '{run_name}' embeds MULTIPLE version tokens "
-            f"v{vtokens} -> ambiguous architecture line. Use ONE leading version and name the "
-            f"component instead (e.g. 'v70_danative', not 'v70_v64depth'). "
-            f"Set COMT_SKIP_NAME_CHECK=1 to bypass."
-        )
-
-    # RULE 2: leading version <-> re-injection consistency.
-    major = int(vtokens[0])
-    reinject_on = bool(getattr(finetuning_args, "v34_direct_hidden_inject", False)
-                       or getattr(finetuning_args, "enable_visual_token_append", False))
-    expect_reinject = major < 70
-    if reinject_on != expect_reinject:
-        line = "re-injection ON (carrier/v34)" if expect_reinject else "NO re-injection (2-forward/bottleneck)"
-        got = "ON" if reinject_on else "OFF"
-        raise ValueError(
-            f"[CoMT naming guard] run_name '{run_name}' is v{major} -> expected {line}, "
-            f"but v34_direct_hidden_inject/enable_visual_token_append imply re-injection={got}. "
-            f"Either fix the version number in run_name or the re-injection flags. "
-            f"(v70+ = no-reinject; below v70 = re-injection.) Set COMT_SKIP_NAME_CHECK=1 to bypass."
-        )
-
-    logger.info(f"[CoMT naming guard] run_name '{run_name}' OK "
-                f"(v{major}, re-injection {'ON' if reinject_on else 'OFF'}).")
-
-
-def _validate_rl_run_naming(run_name: str, name: str) -> None:
-    """Naming guard for RL runs , kept separate from the SFT v-line rules.
-
-    Convention: `v<gen>-rl-v<base>` (dashes or underscores interchangeable, optional suffix).
-        <gen>  = RL generation   (v0 = first RL run)
-        <base> = the SFT architecture the RL run builds on (e.g. v80)
-    Examples: `v0-rl-v80`, `v0_rl_v80_seed7`, `v1-rl-v80-lr5e6`.
-
-    Unlike the SFT guard, TWO version tokens are expected and required here (gen + base), so the
-    SFT "exactly one v-token" rule (RULE 1) is deliberately not applied. The re-injection
-    consistency check (RULE 2) is also skipped: an RL run inherits the base model's architecture
-    wholesale, so its provenance is the `-v<base>` token, not the current re-injection flags.
-    Bypass with COMT_SKIP_NAME_CHECK=1.
-    """
-    import re
-
-    m = re.fullmatch(r"v(\d+)[-_]rl[-_]v(\d+)([-_].*)?", name)
-    if m is None:
-        raise ValueError(
-            f"[CoMT naming guard] RL run_name '{run_name}' must match 'v<gen>-rl-v<base>' "
-            f"(e.g. 'v0-rl-v80' = first RL run on top of v80). Dashes or underscores, optional "
-            f"suffix like '_seed7'. Set COMT_SKIP_NAME_CHECK=1 to bypass."
-        )
-    gen, base = int(m.group(1)), int(m.group(2))
-    logger.info(
-        f"[CoMT naming guard] RL run_name '{run_name}' OK (rl gen v{gen} on top of base v{base})."
-    )
-
-
 def _get_token_id_if_present(tokenizer_like, token: str) -> int | None:
     get_vocab = getattr(tokenizer_like, "get_vocab", None)
     if callable(get_vocab):
@@ -419,10 +316,6 @@ def run_comt(
     callbacks: Optional[list["TrainerCallback"]] = None,
 ):
     # enable_anchor_tokens=False is allowed for pure-SFT ablations (anchor_supervisor stays None)
-
-    # naming guardrail: refuse to train a mislabelled run (e.g. a v70 no-reinject model named "v64...")
-    if training_args.do_train:
-        _validate_run_naming(finetuning_args, training_args)
 
     _maybe_extend_visual_code_tokens(model_args, finetuning_args)
     tokenizer_module = load_tokenizer(model_args)

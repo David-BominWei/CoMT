@@ -2210,49 +2210,7 @@ class CoMTTrainer(Seq2SeqTrainer):
 
 
     @override
-    def _grounding_aux_loss(self, anchor_out: dict, ref: torch.Tensor) -> torch.Tensor:
-        """Sum of the grounding auxiliary losses (SAM/DINO/depth/gist/pointer/quantizer/distill).
-
-        This MIRRORS the grounding subset of compute_loss (trainer.py ~3024-3053), i.e. everything
-        in the SFT `loss` line EXCEPT `text_ce_loss` and the SFT-only inline-behavior KL term.
-        It is used by the RL step so the exact same grounding objectives fire every RL update.
-        NB: keep in sync with compute_loss if the SFT aggregation changes.
-        `ref` is any live tensor on the right device/dtype (for zero fallbacks).
-        """
-        fa = self.finetuning_args
-        z = ref.new_zeros(())
-        anchor_loss_weight = float(getattr(fa, "anchor_loss_weight", 0.0))
-        anchor_sam_weight = float(getattr(fa, "anchor_sam_weight", 1.0))
-        anchor_depth_weight = float(getattr(fa, "anchor_depth_weight", 1.0))
-        combined_anchor = anchor_loss_weight * (
-            anchor_sam_weight * anchor_out.get("sam_alignment_loss", z)
-            + anchor_depth_weight * anchor_out.get("depth_alignment_loss", z)
-        )
-        combined_object_depth = float(getattr(fa, "object_depth_weight", 0.0)) * anchor_out.get("object_depth_loss", z)
-        combined_dino = float(getattr(fa, "anchor_dino_weight", 0.0)) * anchor_out.get("dino_loss", z)
-        combined_gist = (
-            float(getattr(fa, "anchor_gist_dino_weight", 0.0)) * anchor_out.get("gist_dino_loss", z)
-            + float(getattr(fa, "anchor_gist_depth_weight", 0.0)) * anchor_out.get("gist_depth_loss", z)
-        )
-        combined_quantizer = (
-            float(getattr(fa, "sam_quantizer_loss_weight", 0.0)) * anchor_out.get("sam_quantizer_loss", z)
-            + float(getattr(fa, "depth_quantizer_loss_weight", 0.0)) * anchor_out.get("depth_quantizer_loss", z)
-        )
-        raw_distill = anchor_out.get("sam_prompt_distill_loss", z)
-        scaled_distill = torch.log1p(raw_distill) if bool(getattr(fa, "sam_prompt_distill_log_scale", False)) else raw_distill
-        combined_distill = float(getattr(fa, "sam_prompt_distill_loss_weight", 0.0)) * scaled_distill
-        pointer = float(getattr(fa, "pointer_loss_weight", 0.1)) * anchor_out.get("pointer_ref_loss", z)
-        return (
-            combined_anchor + combined_object_depth + combined_dino + combined_gist
-            + combined_quantizer + combined_distill + pointer
-        )
-
     def training_step(self, model: torch.nn.Module, inputs: dict, *args, **kwargs) -> torch.Tensor:
-        # v0-rl-v80: RL stage is a fully separate branch; the SFT path below is untouched.
-        if bool(getattr(self.finetuning_args, "rl_enable", False)):
-            from .rl import rl_training_step
-            return rl_training_step(self, model, inputs)
-
         model.train()
         if self.anchor_supervisor is not None:
             self.anchor_supervisor.train()
