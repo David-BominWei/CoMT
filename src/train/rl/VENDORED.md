@@ -26,7 +26,7 @@ The CoMT-specific methods are no longer inside verl. They were moved, unchanged,
 | verl class | mixin | methods |
 |---|---|---|
 | `verl.trainer.ppo.ray_trainer.RayPPOTrainer` | `comt_rl.trainer_mixin.CoMTTrainerMixin` | 13 `_comt_*` methods: OPD mask, token-level advantage, quality top-up, span / reward metrics, forced-token ids, ... |
-| `verl.workers.actor.dp_actor.DataParallelPPOActor` | `comt_rl.actor_mixin.CoMTActorMixin` | `_comt_aux_init`, `_comt_norm_module`, `_comt_total_grad_norm` |
+| `verl.workers.actor.dp_actor.DataParallelPPOActor` | `comt_rl.actor_mixin.CoMTActorMixin` | `_comt_aux_init`, `_comt_norm_module`, `_comt_total_grad_norm`, `comt_save_heads` / `comt_load_heads`, `_comt_guard_spec` |
 | `verl.workers.reward_manager.vero_vllm_judge.VeroVLLMJudgeRewardManager` | `comt_rl.judge_mixin.CoMTJudgeMixin` | `_apply_comt_grounding`, `_comt_post`, `_comt_wait_healthy` |
 
 What stays in verl, by file (lines added / removed against upstream):
@@ -34,18 +34,19 @@ What stays in verl, by file (lines added / removed against upstream):
 | file | +/- | kind | change |
 |---|---|---|---|
 | `trainer/ppo/ray_trainer.py` | +202 / -24 | recipe | DAPO-style dynamic sampling (`algorithm.filter_groups`), group-spread metrics, fp32 entropy sum, rollout dump fix |
-| | | CoMT hook | one-line calls into the mixin; forced-token mask; two-phase reward (grounding only for the kept groups) |
-| `workers/actor/dp_actor.py` | +158 / -19 | CoMT hook | hidden-state capture for the heads, head-loss step, decode-and-verify quality pass, OPD token mask and coefficient schedule |
+| | | CoMT hook | one-line calls into the mixin; forced-token mask; two-phase reward (grounding only for the kept groups); `comt.guard_renorm` flag to the actor |
+| `workers/actor/dp_actor.py` | +158 / -19 | CoMT hook | hidden-state capture for the heads, head-loss step, decode-and-verify quality pass, OPD token mask and coefficient schedule, guard-renormalised log probs |
 | | | recipe | non-finite gradient counter and loss-scale logging, fp32 entropy loss |
 | `workers/reward_manager/vero_vllm_judge.py` | +118 / -5 | recipe | `length_penalty_cfg` (R_task = 0.8c + 0.3f - ell_d(L)), `truncation_penalty`, overlong-buffer logging by index |
 | | | CoMT hook | span tokens stripped before Vero scoring, span-after-`</think>` format rule, call into `_apply_comt_grounding` |
-| `workers/fsdp_workers.py` | +16 / -1 | recipe + CoMT | the actor keeps its own tokenizer when the reference is a different model (OPD teacher); quality tensors shipped back |
+| `workers/fsdp_workers.py` | +16 / -1 | recipe + CoMT | the actor keeps its own tokenizer when the reference is a different model (OPD teacher); quality tensors shipped back; CoMT heads saved and restored with the actor checkpoint |
 | `workers/rollout/vllm_rollout/vllm_rollout_spmd.py` | +18 / -1 | fix | `cudagraph_mode` option, plain-list `cudagraph_capture_sizes`, per-rank rollout timing log |
 | `workers/config/rollout.py`, `trainer/config/rollout/rollout.yaml` | +3 | fix | `cudagraph_mode` field |
 | `trainer/ppo/reward.py` | +2 | CoMT hook | a strict grounding-service failure is re-raised, not retried |
 | `utils/checkpoint/fsdp_checkpoint_manager.py` | +12 | fix | `max_ckpt_to_keep` also counts the checkpoints already on disk after a resume |
 | `utils/tracking.py` | +7 / -3 | fix | `WANDB_MODE` from the environment (offline unless online and a key is set) |
 | `models/transformers/monkey_patch.py`, `qwen2_vl.py`, `qwen3_5.py` | +38 / -6 | fix | transformers 5.20 compatibility |
+| `models/transformers/qwen3_vl.py` | +22 | CoMT hook | guard-renormalised log probs inside the fused head (`comt.guard_renorm`) |
 
 `vero_reward/math_verify_reward_type_boxed.py` (+28): grounding / clicking answers given as bare coordinates are converted to
 the JSON schema before scoring. This changes Vero's reward on those rows. It was active in every run, the Vero-I teacher included.

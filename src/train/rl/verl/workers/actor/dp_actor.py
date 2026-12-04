@@ -216,6 +216,12 @@ class DataParallelPPOActor(CoMTActorMixin, BasePPOActor):
                 if self.use_fused_kernels:
                     extra_args["temperature"] = temperature
                     extra_args["return_dict"] = True
+                guard_spec = self._comt_guard_spec(micro_batch, indices, seqlen)   # [CoMT] comt.guard_renorm
+                if guard_spec is not None:
+                    if self.use_ulysses_sp:
+                        raise NotImplementedError("comt.guard_renorm does not support Ulysses sequence parallelism")
+                    if self.use_fused_kernels:
+                        extra_args["comt_guard"] = guard_spec   # applied inside the fused head (lm_head is gathered there)
                 # (forward data) here we set token_type_ids if available
                 if 'token_type_ids' in micro_batch:
                     extra_args["token_type_ids"] = token_type_ids_rmpad
@@ -255,13 +261,19 @@ class DataParallelPPOActor(CoMTActorMixin, BasePPOActor):
 
                     # if use_sp: ((total_nnz / sp) + pad) ; if not use_sp: (batch, seqlen)
                     inplace_backward = True
-                    if calculate_entropy:
+                    if calculate_entropy or guard_spec is not None:
                         inplace_backward = False
                     log_probs = logprobs_from_logits(
                         logits=logits_rmpad,
                         labels=input_ids_rmpad_rolled,
                         inplace_backward=inplace_backward,
                     )
+                    if guard_spec is not None:   # [CoMT] comt.guard_renorm on the materialized logits
+                        from comt_rl.guard_rules import renorm_log_probs
+                        rows = guard_spec["rows"]
+                        log_probs = renorm_log_probs(log_probs, rows, logits_rmpad[rows][:, guard_spec["U"]],
+                                                     logits_rmpad[rows, input_ids_rmpad_rolled[rows]],
+                                                     guard_spec["member"], guard_spec["only"])
 
                     # compute entropy
                     if calculate_entropy:
@@ -309,6 +321,8 @@ class DataParallelPPOActor(CoMTActorMixin, BasePPOActor):
                 log_probs = full_log_probs.squeeze(-1)[:, -response_length - 1 : -1]  # (bsz, response_length)
 
             else:  # not using rmpad and no ulysses sp
+                if getattr(self, "_comt_guard_renorm", False):
+                    raise NotImplementedError("comt.guard_renorm needs use_remove_padding")
                 extra_args = {}
                 if self.use_fused_kernels:
                     extra_args["temperature"] = temperature
@@ -412,6 +426,8 @@ class DataParallelPPOActor(CoMTActorMixin, BasePPOActor):
 
         micro_batch_size = data.meta_info["micro_batch_size"]
         temperature = data.meta_info["temperature"]  # temperature must be in the data.meta_info to avoid silent error
+        # [CoMT] comt.guard_renorm (set by the trainer): the policy, not the reference teacher, is scored under the guard
+        self._comt_guard_renorm = bool(data.meta_info.get("comt_guard_renorm", False)) and self.actor_optimizer is not None
         use_dynamic_bsz = data.meta_info["use_dynamic_bsz"]
         has_multi_modal_inputs = "multi_modal_inputs" in data.non_tensor_batch.keys()
         select_keys = ["responses", "input_ids", "attention_mask", "position_ids"]
@@ -501,6 +517,8 @@ class DataParallelPPOActor(CoMTActorMixin, BasePPOActor):
         self.actor_module.train()
 
         temperature = data.meta_info["temperature"]  # temperature must be in the data.meta_info to avoid silent error
+        # [CoMT] comt.guard_renorm (set by the trainer): the policy, not the reference teacher, is scored under the guard
+        self._comt_guard_renorm = bool(data.meta_info.get("comt_guard_renorm", False)) and self.actor_optimizer is not None
 
         select_keys = [
             "responses",
@@ -722,15 +740,7 @@ class DataParallelPPOActor(CoMTActorMixin, BasePPOActor):
                                       "actor/grad_scale": getattr(self, "_last_grad_scale", 1.0)}
                 if comt_aux is not None:
                     mini_batch_metrics["comt/head_grad_norm"] = comt_aux.step()
-                    self._comt_updates += 1
-                    if self._comt_save_dir and torch.distributed.get_rank() == 0:
-                        os.makedirs(self._comt_save_dir, exist_ok=True)
-                        sd = {"heads": comt_aux.state_dict_heads(), "updates": self._comt_updates}
-                        torch.save(sd, os.path.join(self._comt_save_dir, "heads_latest.pt.tmp"))
-                        os.replace(os.path.join(self._comt_save_dir, "heads_latest.pt.tmp"),
-                                   os.path.join(self._comt_save_dir, "heads_latest.pt"))
-                        if self._comt_updates % 50 == 0:
-                            torch.save(sd, os.path.join(self._comt_save_dir, f"heads_update{self._comt_updates}.pt"))
+                    self._comt_updates += 1   # the heads are saved with the policy checkpoint (CoMTActorMixin.comt_save_heads)
                 append_to_dict(metrics, mini_batch_metrics)
         self.actor_optimizer.zero_grad()
         if comt_aux is not None:

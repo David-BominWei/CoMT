@@ -277,6 +277,21 @@ def forward_with_normal_backend(
     )
 
 
+def _comt_guard_renorm(self, log_probs, hidden_states, rolled_labels, temperature, spec):
+    """[CoMT] comt.guard_renorm: rescore the sampled tokens under the rollout guard's constraints
+    (comt_rl.guard_rules.renorm_log_probs). Runs here because the lm_head weight is gathered inside the forward."""
+    from comt_rl.guard_rules import renorm_log_probs
+
+    rows = spec["rows"]
+    hs = hidden_states.reshape(-1, hidden_states.shape[-1])[rows].float()
+    w = self.lm_head.weight
+    l_u = hs @ w[spec["U"]].float().T / temperature
+    lab = rolled_labels.reshape(-1)[rows]
+    l_t = (hs * w[lab].float()).sum(-1) / temperature
+    flat = renorm_log_probs(log_probs.reshape(-1), rows, l_u, l_t, spec["member"], spec["only"])
+    return flat.view_as(log_probs)
+
+
 def forward_with_torch_backend(
     self: "Qwen3VLForConditionalGeneration",
     input_ids: torch.LongTensor = None,
@@ -286,6 +301,7 @@ def forward_with_torch_backend(
 ) -> "Qwen3VLCausalLMOutputForPPO":
     from verl.utils.experimental.torch_functional import FusedLinearForPPO
 
+    comt_guard = kwargs.pop("comt_guard", None)
     outputs = self.model(input_ids, **kwargs)
     hidden_states = outputs[0]
 
@@ -304,6 +320,8 @@ def forward_with_torch_backend(
         input_ids=rolled_labels,
         temperature=temperature,
     )
+    if comt_guard is not None:
+        log_probs = _comt_guard_renorm(self, log_probs, hidden_states, rolled_labels, temperature, comt_guard)
     return Qwen3VLCausalLMOutputForPPO(
         log_probs=log_probs,
         entropy=entropy,
@@ -320,6 +338,7 @@ def forward_with_triton_backend(
 ) -> "Qwen3VLCausalLMOutputForPPO":
     from verl.utils.kernel.linear_cross_entropy import linear_cross_entropy
 
+    comt_guard = kwargs.pop("comt_guard", None)
     outputs = self.model(input_ids, **kwargs)
     hidden_states = outputs[0]
 
@@ -338,6 +357,8 @@ def forward_with_triton_backend(
         temperature,
         "none",
     )
+    if comt_guard is not None:
+        log_probs = _comt_guard_renorm(self, log_probs, hidden_states, rolled_labels, temperature, comt_guard)
     return Qwen3VLCausalLMOutputForPPO(
         log_probs=log_probs,
         entropy=entropy,

@@ -52,6 +52,10 @@ reward_model:
 
 comt:
   mask_forced_tokens: true      # guard-forced tokens are excluded from the policy-gradient loss
+  # The span guard constrains sampling (forced tokens, end-or-empty, banned tokens). The actor scores the sampled tokens
+  # under the same constraints, so the old/new log probs and the GSPO ratio match the distribution the rollout sampled
+  # from (comt_rl.guard_rules). Off = score them under the unconstrained model distribution.
+  guard_renorm: true
   offpolicy_min_prob: 1.0e-6    # monitor only
   uniform_correct_quota: 0.25   # dynamic sampling may keep up to 25% all-correct groups whose span structure differs
   opd:                          # on-policy distillation to the text-only RL teacher on stem / chart prompts

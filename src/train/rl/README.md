@@ -18,9 +18,19 @@ Qwen3-VL-4B-Instruct  --train_teacher.sh (step 250)-->  COMT_OPD_TEACHER for bot
 ```
 
 verl checkpoints keep the HF policy under `global_step_N/actor/huggingface` (`checkpoint.save_contents` includes
-`hf_model`) and the actor writes the head weights to `<out>/checkpoints/<EXP>/comt_heads/heads_update<N>.pt`
-(`COMT_AUX_SAVE_DIR`); the export tool pairs the two. verl writes only its own files into `actor/huggingface`, so the
+`hf_model`). The heads, their optimizer state and the update count are saved next to it as
+`global_step_N/actor/comt_heads.pt`, so resuming restores policy and heads of the same step, and the export tool
+checks that the heads file belongs to step N. verl writes only its own files into `actor/huggingface`, so the
 processor files are taken from `--template` (the previous stage's policy).
+
+## Sampling under the span guard
+
+The span guard (`comt_rl.guard_v94`) constrains rollout sampling: span interiors are forced, a SAM span closes only on
+`<|sam_end|>` or `<|sam_empty|>`, and some tokens are banned outside spans (new spans past the cap, `<point>` past its
+budget, EOS right after a span closes). With `comt.guard_renorm` (on in `configs/comt_base.yaml`) the actor replays the
+guard on each sampled response (`comt_rl.guard_rules`) and scores every token under the same constraints, so the old
+and new log probabilities, and the GSPO ratio, refer to the distribution the rollout actually sampled from. Forced
+tokens get log probability 0 and stay out of the loss (`comt.mask_forced_tokens`).
 
 ## On-policy distillation
 

@@ -30,10 +30,9 @@ import re
 import torch
 from vllm.v1.sample.logits_processor import AdapterLogitsProcessor
 
-from comt_rl.guard import _is_loop
+from comt_rl.guard_rules import _is_loop, _tid, channel_table
 
 NEG = -float("inf")
-N_GDINO = int(os.environ.get("COMT_N_GDINO_PADS", "16"))
 # multi-image nudge (rollout only, off unless COMT_MI_NUDGE_P > 0): when the text names a later image ("Image 2",
 # "second picture") and fewer gdino blocks than that ordinal have been emitted, add COMT_MI_NUDGE_BIAS to the gdino start
 # logit for the next COMT_MI_NUDGE_WIN tokens, on a random COMT_MI_NUDGE_P fraction of requests. The start token stays in the
@@ -41,30 +40,6 @@ N_GDINO = int(os.environ.get("COMT_N_GDINO_PADS", "16"))
 MI_CUE_RE = re.compile(r"(?:(?:image|picture|photo|frame|img)\s*#?\s*([2-4])\b)|(?:(second|third|fourth|right)\s+(?:image|picture|photo|frame))", re.I)
 MI_ORD = {"second": 2, "third": 3, "fourth": 4, "right": 2}
 SAM_EMPTY_MODE = os.environ.get("COMT_SAM_EMPTY_MODE", "choice")
-
-
-def _tid(tok, t):
-    v = tok.convert_tokens_to_ids(t)
-    return None if v is None or (tok.unk_token_id is not None and v == tok.unk_token_id) else v
-
-
-def channel_table(tok):
-    """name -> {start, end, seq (forced interior ids in order), empty (alternative closing token or None)}"""
-    ch = {}
-    if _tid(tok, "<|sam_start|>") is not None:
-        ch["sam"] = {"start": _tid(tok, "<|sam_start|>"), "end": _tid(tok, "<|sam_end|>"), "seq": [_tid(tok, "<|sam_pad|>")] * 4,
-                     "empty": _tid(tok, "<|sam_empty|>")}
-    if _tid(tok, "<|gdino_start|>") is not None:
-        pads = [_tid(tok, f"<|gdino_pad_{k}|>") for k in range(1, N_GDINO + 1)]
-        if any(p is None for p in pads):                      # single-pad legacy layout
-            pads = [_tid(tok, "<|gdino_pad|>")] * 4
-        ch["gdino"] = {"start": _tid(tok, "<|gdino_start|>"), "end": _tid(tok, "<|gdino_end|>"), "seq": pads, "empty": None}
-    if _tid(tok, "<|gdepth_start|>") is not None:
-        ch["gdepth"] = {"start": _tid(tok, "<|gdepth_start|>"), "end": _tid(tok, "<|gdepth_end|>"), "seq": [_tid(tok, "<|gdepth_pad|>")] * 4, "empty": None}
-    for name, c in ch.items():
-        if c["end"] is None or any(p is None for p in c["seq"]):
-            raise ValueError(f"guard_v94: channel {name} is missing tokens in this tokenizer")
-    return ch
 
 
 class CoMTSpanGuardV94(AdapterLogitsProcessor):

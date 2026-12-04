@@ -1085,6 +1085,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             local_path=local_path, hdfs_path=hdfs_path, global_step=global_step, max_ckpt_to_keep=max_ckpt_to_keep
         )
         dist.barrier()
+        if hasattr(self.actor, "comt_save_heads"):   # [CoMT] heads + their optimizer, same step as the policy
+            self.actor.comt_save_heads(local_path, global_step)
 
         if self._is_lora and hasattr(getattr(self, "actor_module", self.actor_module_fsdp), "peft_config"):
             lora_save_path = os.path.join(local_path, "lora_adapter")
@@ -1133,6 +1135,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.checkpoint_manager.load_checkpoint(
             local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
         )
+        if self._is_actor and hasattr(self.actor, "comt_load_heads"):   # [CoMT] heads of the same step
+            self.actor.comt_load_heads(local_path)
         self._maybe_force_molmo2_resume_lr(local_path=local_path)
 
         if self._is_offload_param:

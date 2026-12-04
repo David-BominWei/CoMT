@@ -1258,6 +1258,8 @@ class RayPPOTrainer(CoMTTrainerMixin):
 
                     # compute global_valid tokens
                     batch.meta_info["global_token_num"] = torch.sum(batch.batch["attention_mask"], dim=-1).tolist()
+                    # [CoMT] score the sampled tokens under the rollout guard's constraints (comt_rl.guard_rules)
+                    batch.meta_info["comt_guard_renorm"] = bool(self.config.get("comt", {}).get("guard_renorm", False))
 
                     if not use_dynamic_sampling:  # dynamic sampling already scored the batch
                         with marked_timer("reward", timing_raw, color="yellow"):

@@ -6,7 +6,7 @@ A heads directory holds two files:
 
 Sources the heads can come from:
   * the `anchor_supervisor.bin` saved next to a LlamaFactory SFT checkpoint (the SFT stage);
-  * a `heads.pt` / `heads_latest.pt` / `heads_update<N>.pt` written by the RL actor
+  * a `heads.pt` / `comt_heads.pt` / `heads_update<N>.pt` written by the RL actor
     ({"heads": state_dict, "updates": N}, see comt_rl.actor_mixin);
   * an existing heads directory (re-exported with a new note).
 

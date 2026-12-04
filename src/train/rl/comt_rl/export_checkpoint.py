@@ -9,10 +9,10 @@ Sources
                            (shards without them are hard-linked) and the heads come from <dir>/anchor_supervisor.bin
                            (absent for the pure ablation: policy only).
   --rl-step <dir>          a verl checkpoint `.../checkpoints/<EXP>/global_step_N`: the policy is actor/huggingface
-                           (saved by `save_contents: [..., hf_model]`), the heads the latest `comt_heads/heads_update*.pt`
-                           written at or before that step (falls back to heads_latest.pt).
+                           (saved by `save_contents: [..., hf_model]`), the heads actor/comt_heads.pt of the same
+                           step (checked against N).
   --policy <hf dir> --heads <file|dir>   explicit inputs (e.g. an archived step: huggingface/ + heads.pt).
-A run without CoMT heads (the pure Vero teacher) exports the policy only: --rl-step on a run that has no comt_heads/,
+A run without CoMT heads (the pure Vero teacher) exports the policy only: --rl-step on a run that saved no heads,
 --policy without --heads, or --no-heads. The teacher step-250 policy is what COMT_OPD_TEACHER points at.
 
 verl writes only the files it owns into actor/huggingface (config, generation config, tokenizer, model.safetensors);
@@ -129,36 +129,28 @@ def fill_processor_files(dst, template=None):
 
 
 def rl_step_heads(step_dir, updates_per_step=2):
-    """The heads file for a verl global_step_N dir.
+    """The heads file of a verl global_step_N dir: actor/comt_heads.pt, saved together with the policy of that step.
 
-    The actor writes `comt_heads/heads_latest.pt` after every head update and `heads_update<U>.pt` every 50 updates
-    (dp_actor.py); with 2 optimizer updates per step the exact file for step N is heads_update<2N>.pt. Order of
-    preference: the exact file; heads_latest.pt when N is the run's latest checkpoint (so nothing newer exists);
-    otherwise the newest heads_update file at or before 2N (stale by < 25 steps, reported).
+    The file records the step it was saved at, which must be N. Runs without that file (an older layout) are accepted
+    only with the exact per-update file comt_heads/heads_update<N * updates_per_step>.pt; nothing older or newer is used.
     """
-    exp_dir = os.path.dirname(step_dir.rstrip("/"))
-    heads_dir = os.path.join(exp_dir, "comt_heads")
+    import torch
     step = int(re.search(r"global_step_(\d+)", step_dir).group(1))
-    exact = os.path.join(heads_dir, f"heads_update{step * updates_per_step}.pt")
+    path = os.path.join(step_dir, "actor", "comt_heads.pt")
+    if os.path.exists(path):
+        saved = int(torch.load(path, map_location="cpu", weights_only=False).get("global_step", -1))
+        if saved != step:
+            raise RuntimeError(f"{path} was saved at step {saved}, not {step}")
+        return path
+    exact = os.path.join(os.path.dirname(step_dir.rstrip("/")), "comt_heads", f"heads_update{step * updates_per_step}.pt")
     if os.path.exists(exact):
         return exact
-    latest = os.path.join(heads_dir, "heads_latest.pt")
-    marker = os.path.join(exp_dir, "latest_checkpointed_iteration.txt")
-    if os.path.exists(latest) and os.path.exists(marker) and int(open(marker).read().strip() or 0) == step:
-        return latest
-    candidates = []
-    for c in glob.glob(os.path.join(heads_dir, "heads_update*.pt")):
-        u = int(re.search(r"heads_update(\d+)", c).group(1))
-        if u <= step * updates_per_step:
-            candidates.append((u, c))
-    if candidates:
-        u, c = max(candidates)
-        print(f"NOTE: heads for step {step} taken from {os.path.basename(c)} (head update {u}, {step - u // updates_per_step} steps earlier)")
-        return c
-    if os.path.exists(latest):
-        print(f"NOTE: heads for step {step} taken from heads_latest.pt (the run went past this step)")
-        return latest
-    raise FileNotFoundError(f"{heads_dir}: no heads_update*.pt / heads_latest.pt (COMT_AUX_SAVE_DIR of the run)")
+    raise FileNotFoundError(f"{step_dir}: no actor/comt_heads.pt (nor {exact}); no heads saved at this step")
+
+
+def has_rl_heads(step_dir):
+    return (os.path.exists(os.path.join(step_dir, "actor", "comt_heads.pt"))
+            or os.path.isdir(os.path.join(os.path.dirname(step_dir.rstrip("/")), "comt_heads")))
 
 
 def hidden_size_of(policy_dir):
@@ -210,12 +202,11 @@ def main(argv=None):
         if not os.path.exists(os.path.join(hf, "model.safetensors")):
             sys.exit(f"{hf}: no model.safetensors; the run must save with checkpoint.save_contents including hf_model")
         copy_policy(hf, policy_out, a.template)
-        has_heads = os.path.isdir(os.path.join(os.path.dirname(a.rl_step.rstrip("/")), "comt_heads"))
-        if has_heads and not a.no_heads:
+        if has_rl_heads(a.rl_step) and not a.no_heads:
             heads_src = rl_step_heads(a.rl_step, a.updates_per_step)
             note = a.note or f"RL heads {os.path.basename(heads_src)} of {os.path.abspath(a.rl_step)}"
         else:
-            print(f"{a.rl_step}: no comt_heads/ (a run without CoMT heads); exporting the policy only")
+            print(f"{a.rl_step}: no CoMT heads (a run without them); exporting the policy only")
     else:
         copy_policy(a.policy, policy_out, a.template)
         if a.heads and not a.no_heads:

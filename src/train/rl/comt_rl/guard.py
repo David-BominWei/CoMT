@@ -20,22 +20,11 @@ import os
 import torch
 from vllm.v1.sample.logits_processor import AdapterLogitsProcessor
 
+from comt_rl.guard_rules import _is_loop  # noqa: F401  (used below and by guard_v94)
+
 CHANNELS = ("sam", "dino", "gdino", "gdepth")
 N_PADS = 4
 NEG = -float("inf")
-
-
-def _is_loop(ids, min_p=8, max_p=128, min_len=96):
-    """True if the tail of ids is one block of period p (8..128) repeated back to back, covering >= min_len tokens."""
-    n = len(ids)
-    for p in range(min_p, min(max_p, n // 2) + 1):
-        reps = max(2, -(-min_len // p))
-        if reps * p > n:
-            break
-        block = ids[n - p:]
-        if all(ids[n - (r + 1) * p: n - r * p] == block for r in range(1, reps)):
-            return True
-    return False
 
 
 def span_token_ids(tokenizer):

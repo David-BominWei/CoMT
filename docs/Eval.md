@@ -11,7 +11,7 @@ local vLLM servers, one per GPU, with the VLMEvalKit client in the same environm
 ```bash
 NAME=comt MODEL=out/final/policy GPUS=0,1,2,3 COMT_EVAL_DIR=eval_out \
   bash scripts/eval_comt.sh
-EVAL_OUT_ROOT=eval_out/outputs_full python src/eval/collect.py    # the scoreboard
+COMT_EVAL_DIR=eval_out python src/eval/collect.py --mode full    # the scoreboard
 ```
 
 The servers are stopped when the script exits.

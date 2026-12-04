@@ -9,7 +9,7 @@
 # Run it with the environment of scripts/setup_env.sh comt active (vllm, comt_rl for the span guard, vlmeval). With the
 # paper's separate environments: RL env active, EVAL_PYTHON = the eval env's python. The heads are not used.
 # MODEL is a servable policy dir (scripts/export_checkpoint.sh). The judge key is OPENAI_API_KEY.
-# Scores: EVAL_OUT_ROOT=$COMT_EVAL_DIR/outputs_full $EVAL_PYTHON src/eval/collect.py
+# Scores: COMT_EVAL_DIR=$COMT_EVAL_DIR $EVAL_PYTHON src/eval/collect.py --mode full
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 source "$ROOT/scripts/_paths.sh"   # relative paths -> absolute, before any cd

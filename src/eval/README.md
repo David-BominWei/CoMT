@@ -32,6 +32,7 @@ into `$LMUData` (default `$COMT_EVAL_DIR/LMUData`). The judge key is `OPENAI_API
 ## Provenance
 
 `run_eval.py`, `collect.py`, `make_lite.py`, `rescore_charxiv.py`, `serve_policy.sh`, `stop_policy.sh` and
-`lite_indices/` are the scripts that produced the paper's numbers. Only their paths were made relative (VLMEvalKit next
-to these files, outputs under `COMT_EVAL_DIR`), and `run_eval.py` gained `--dry-run`. `collect.py` in full mode lists
-the four extra sets of the paper table and reads MMMU's validation split.
+`lite_indices/` come from the evaluation of the paper, with paths made relative (VLMEvalKit next to these files,
+outputs under `COMT_EVAL_DIR`). `collect.py` reads each score from an explicitly named file, row and metric (its `SPEC`
+table: e.g. MMMU's validation split, HallusionBench's Avg), stops on anything ambiguous, and writes
+`summary_sources.csv` with the run, file, split and metric behind every number.

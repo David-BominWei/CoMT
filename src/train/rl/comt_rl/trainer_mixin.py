@@ -227,8 +227,10 @@ class CoMTTrainerMixin:
         Sentence ends are tokens whose text ends in . ! ? (short, not a number, and not followed by a digit token) or holds a newline."""
         try:
             opd = self.config.get("comt", {}).get("opd", None)
-            if not opd or not opd.get("enable", False) or "ref_log_prob" not in batch.batch:
+            if not opd or not opd.get("enable", False):
                 return {}
+            if "ref_log_prob" not in batch.batch:
+                raise RuntimeError("comt.opd.enable is set but the batch has no ref_log_prob (the teacher's log probs)")
             domains = set(str(d) for d in opd.get("domains", ["stem", "chart_ocr"]))
             resp = batch.batch["responses"]; dev = resp.device
             rm = batch.batch["response_mask"].bool() if "response_mask" in batch.batch else batch.batch["attention_mask"][:, -resp.shape[1]:].bool()
@@ -306,9 +308,9 @@ class CoMTTrainerMixin:
                 out["comt/opd_kl_mean"] = float((k3 * mask).sum() / n)
                 out["comt/opd_logp_gap_mean"] = float(((batch.batch["old_log_probs"] - batch.batch["ref_log_prob"]) * mask).sum() / n)
             return out
-        except Exception as exc:   # never let the mask kill a step
-            print(f"[comt_opd_mask] skipped: {exc}")
-            return {}
+        except Exception as exc:
+            # Without opd_mask the actor would take the KL over the whole response, which is a different objective.
+            raise RuntimeError(f"[comt_opd_mask] could not build the OPD mask: {exc}") from exc
 
     def _comt_uniform_group_advantage(self, batch):
         """Groups whose rollouts all have the same task accuracy (the uniform-correct quota keeps them so the
