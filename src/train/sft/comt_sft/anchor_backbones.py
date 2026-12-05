@@ -13,10 +13,8 @@
 # limitations under the License.
 
 import os
-from collections.abc import Callable
 from contextlib import nullcontext
 
-import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -41,12 +39,6 @@ except Exception as sam3_import_error:
     Sam3Prompt = None
     _SAM3_IMPORT_ERROR = sam3_import_error
 
-try:
-    from depth_anything_v2.dpt import DepthAnythingV2
-    _DEPTH_IMPORT_ERROR = None
-except Exception as depth_import_error:
-    DepthAnythingV2 = None
-    _DEPTH_IMPORT_ERROR = depth_import_error
 
 
 DEFAULT_SAM3_MAX_MASKS_PER_OBJECT = 8
@@ -137,19 +129,13 @@ class AnchorBackbones:
         device: str | torch.device = "cpu",
         sam3=None,
         sam3_processor=None,
-        depth_model=None,
-        depth_layer_idx: list[int] | None = None,
         sam3_prompt_mask_dedup_iou: float = 0.95,
-        depth_teacher_feature_fn: Callable | None = None,
         sam3_teacher_bf16: bool = False,
     ) -> None:
         self.device = torch.device(device)
         self.sam3 = sam3
         self.sam3_processor = sam3_processor
-        self.depth_model = depth_model
-        self.depth_layer_idx = list(depth_layer_idx) if depth_layer_idx is not None else None
         self.sam3_prompt_mask_dedup_iou = float(sam3_prompt_mask_dedup_iou)
-        self.depth_teacher_feature_fn = depth_teacher_feature_fn
         self.sam3_teacher_bf16 = bool(sam3_teacher_bf16)
 
     def _sam3_compute_dtype(self) -> torch.dtype:
@@ -188,10 +174,6 @@ class AnchorBackbones:
             self.sam3.to(device=self.device, dtype=self._sam3_compute_dtype())
         if self.sam3_processor is not None:
             self.sam3_processor.device = self.device
-        if self.depth_model is not None:
-            # Keep the frozen depth teacher in fp32. It is only used for target
-            # feature extraction, and mixed precision here has been unstable.
-            self.depth_model.to(device=self.device, dtype=torch.float32)
 
     @torch.no_grad()
     def get_sam3_image_state(self, image):
@@ -451,46 +433,6 @@ class AnchorBackbones:
             return empty_masks
         return prompt_masks
 
-    @torch.no_grad()
-    def get_depth_teacher_feature(self, image) -> torch.Tensor:
-        if self.depth_teacher_feature_fn is not None:
-            return self.depth_teacher_feature_fn(image)
-        if self.depth_model is None:
-            raise RuntimeError("Depth teacher requested but depth model is unavailable.")
-
-        raw_img = image.convert("RGB").resize((256, 256))
-        raw_img = np.array(raw_img)
-        img, _ = self.depth_model.image2tensor(raw_img)
-        img = img.to(device=self.device, dtype=torch.float32).contiguous()
-
-        layer_idx = self.depth_layer_idx
-        if layer_idx is None:
-            encoder = getattr(self.depth_model, "encoder", None)
-            index_map = getattr(self.depth_model, "intermediate_layer_idx", {})
-            layer_idx = list(index_map.get(encoder, []))
-        if not layer_idx:
-            raise RuntimeError("Depth teacher layer indices are unavailable.")
-
-        autocast_kwargs = {"device_type": self.device.type, "enabled": False}
-        with torch.autocast(**autocast_kwargs):
-            features = self.depth_model.pretrained.get_intermediate_layers(
-                img,
-                layer_idx,
-                return_class_token=True,
-            )
-        last_feature = features[-1]
-        if isinstance(last_feature, tuple) and len(last_feature) == 2:
-            patch_tokens, cls_token = last_feature
-        else:
-            patch_tokens, cls_token = last_feature, None
-
-        if cls_token is not None:
-            if cls_token.dim() == 3 and cls_token.size(1) == 1:
-                cls_token = cls_token[:, 0]
-            return cls_token.squeeze(0).float()
-
-        return patch_tokens.mean(dim=1).squeeze(0).float()
-
     def _empty_sam_masks(self) -> torch.Tensor:
         return torch.empty((0, 256, 256), dtype=torch.float32, device=self.device)
 
@@ -651,11 +593,11 @@ def load_anchor_backbones(
     sam3_teacher_bf16: bool = False,
 ) -> AnchorBackbones:
     anchor_model_ids = set(normalize_anchor_model_ids(anchor_model_id))
-    unsupported_anchor_ids = anchor_model_ids.difference({"sam3", "depth"})
+    unsupported_anchor_ids = anchor_model_ids.difference({"sam3"})
     if unsupported_anchor_ids:
         unsupported_list = ", ".join(sorted(unsupported_anchor_ids))
         raise ValueError(
-            f"Unsupported anchor_model_id entries: {unsupported_list}. Only `sam3` and `depth` are supported."
+            f"Unsupported anchor_model_id entries: {unsupported_list}. Only `sam3` is supported."
         )
 
     init_kwargs = {
@@ -685,19 +627,6 @@ def load_anchor_backbones(
         sam3 = sam3.eval()
         init_kwargs["sam3"] = sam3
         init_kwargs["sam3_processor"] = Sam3Processor(sam3, device="cpu")
-
-    if "depth" in anchor_model_ids:
-        if DepthAnythingV2 is None:
-            raise ImportError("DepthAnythingV2 is unavailable.") from _DEPTH_IMPORT_ERROR
-
-        depth_model_config = {"encoder": "vitl", "features": 256, "out_channels": [256, 512, 1024, 1024]}
-        depth_checkpoint = os.path.join(os.environ.get("COMT_TEACHERS_DIR", ""), "Depth-Anything-V2-Large", "depth_anything_v2_vitl.pth")  # same weights as src/experts/depth_anything_v2
-        depth_model = DepthAnythingV2(**depth_model_config)
-        depth_model.load_state_dict(torch.load(depth_checkpoint, map_location="cpu"))
-        for parameter in depth_model.parameters():
-            parameter.requires_grad = False
-        init_kwargs["depth_model"] = depth_model.eval()
-        init_kwargs["depth_layer_idx"] = [4, 11, 17, 23]
 
     backbones = AnchorBackbones(**init_kwargs)
     backbones.set_device(device)

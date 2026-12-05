@@ -34,13 +34,8 @@ sam_bce_loss_weight: 1.0
 sam_dice_loss_weight: 1.0
 anchor_loss_weight: 1.0
 anchor_sam_weight: 0.4
-anchor_depth_weight: 0.0
 train_on_empty_anchor_tokens_only: true
 sam_empty_loss_weight: 0.3
-sam_quantizer_mode: none
-sam_quantizer_bottleneck_dim: 256
-sam_quantizer_loss_weight: 0.0
-sam_prompt_distill_loss_weight: 0.0
 enable_object_depth: true
 object_depth_weight: 0.3
 object_depth_margin: 0.1
@@ -53,9 +48,6 @@ dino_tau: 0.07
 dino_queue_size: 4096
 dino_center_ema: true
 dino_center_momentum: 0.99
-enable_dino_span: false
-dino_tokens_per_mask: 0
-dino_use_dedicated_span: false
 enable_gist_head: true
 global_gist_dir: ""   # [launcher] $COMT_SFT_DATA/v95_global_gist
 anchor_gist_dino_weight: 0.3
@@ -79,30 +71,9 @@ enable_pointer_head: true
 pointer_loss_weight: 0.1
 pointer_head_dim: 256
 pointer_token: "<point>"
-enable_point_reinjection: false
 pointer_projection: true
-point_pad_token: "<point_pad>"
-point_pad_count: 0
-point_reinjection_pool: mean
 
-### re-injection and carrier variants (all off)
-enable_sam_backproj: false
-enable_depth_backproj: false
-enable_visual_token_append: false
-v34_direct_hidden_inject: false
-carrier_reinject_all_channels: false
-v34_detach_consume: false
-v34_inject_ce_weight: 1.0
-
-### ground pressure (off)
-enable_ground_pressure: false
-ground_pressure_warmup_steps: 100
-ground_pressure_ramp_steps: 300
-ground_pressure_hold_steps: 2000
-ground_pressure_mu_min: 0.1
-ground_pressure_mu_final: 0.1
-ground_pressure_lambda_max: 2.0
-ground_pressure_lambda_floor: 2.0
+### text CE weighting, attention backend
 think_output_weight: 1.0
 think_weight_zero_prob: 0.0
 think_weight_warmup_steps: 200
@@ -140,10 +111,6 @@ bf16: true
 use_reentrant_gc: false
 ddp_find_unused_parameters: true
 ddp_timeout: 180000000
-v54_cross_pass_kl_weight: 0.0
-v54_cross_pass_kl_temperature: 1.0
-v54b_three_forward: false
-inline_teacher_gate_level: sample
 enable_bottleneck_mask: true
 bottleneck_prob: 0.5
 seed: 7

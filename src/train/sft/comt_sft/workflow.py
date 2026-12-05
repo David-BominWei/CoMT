@@ -20,9 +20,7 @@ from typing import TYPE_CHECKING, Optional
 from llamafactory.data import CoMTDataCollatorWith4DAttentionMask, get_dataset, get_template_and_fix_tokenizer
 from llamafactory.extras.constants import IGNORE_INDEX
 from llamafactory.extras.logging import get_logger
-from llamafactory.extras.misc import calculate_tps
 from llamafactory.extras.packages import is_transformers_version_greater_than
-from llamafactory.extras.ploting import plot_loss
 from llamafactory.model import load_model, load_tokenizer
 from llamafactory.train.trainer_utils import create_modelcard_and_push
 from .metric import ComputeAccuracy, ComputeSimilarity, eval_logit_processor
@@ -32,10 +30,7 @@ from llamafactory.train.full_ema import FullEmaCallback
 
 from .anchor_backbones import load_anchor_backbones, normalize_anchor_model_ids, set_sam_image_resolution
 from .anchor_supervisor import AnchorSupervisor
-from .codebook import build_visual_code_tokens
-from .depth_branch import DEPTH_END_TOKEN, DEPTH_PAD_TOKEN, DEPTH_START_TOKEN, DepthBranch
-from .sam_branch import SAM_EMPTY_TOKEN, SAM_END_TOKEN, SAM_PAD_TOKEN, SAM_START_TOKEN, SamBranch, set_mask_resolution, set_mask_redirect_dir
-from .visual_token_bridge import VisualTokenBridge
+from .sam_branch import SAM_EMPTY_TOKEN, SAM_END_TOKEN, SAM_PAD_TOKEN, SAM_START_TOKEN, SamBranch, set_mask_resolution
 
 if TYPE_CHECKING:
     from transformers import Seq2SeqTrainingArguments, TrainerCallback
@@ -96,7 +91,7 @@ def _infer_model_hidden_size(model) -> int:
     raise ValueError("Unable to infer model hidden size for CoMT anchor branches.")
 
 
-def _build_anchor_supervisor(model, tokenizer, finetuning_args, training_args=None) -> AnchorSupervisor | None:
+def _build_anchor_supervisor(model, tokenizer, finetuning_args) -> AnchorSupervisor | None:
     anchor_model_ids = set(normalize_anchor_model_ids(getattr(finetuning_args, "anchor_model_id", None)))
     if len(anchor_model_ids) == 0:
         return None
@@ -106,7 +101,6 @@ def _build_anchor_supervisor(model, tokenizer, finetuning_args, training_args=No
     sam_mask_res = int(getattr(finetuning_args, "sam_mask_resolution", 256))
     set_mask_resolution(sam_mask_res)
     set_sam_image_resolution(sam_mask_res)
-    set_mask_redirect_dir(getattr(finetuning_args, "sam_mask_redirect_dir", "") or None)
     backbones = load_anchor_backbones(
         finetuning_args.anchor_model_id,
         device="cpu",
@@ -115,9 +109,6 @@ def _build_anchor_supervisor(model, tokenizer, finetuning_args, training_args=No
 
     sam_branch = None
     if "sam3" in anchor_model_ids:
-        sam_warmup_optimizer_steps = int(getattr(finetuning_args, "sam_quantizer_warmup_steps", 0))
-        sam_accum = int(getattr(training_args, "gradient_accumulation_steps", 1)) if training_args is not None else 1
-        sam_warmup_forward_calls = max(0, sam_warmup_optimizer_steps * sam_accum)
         sam_branch = SamBranch(
             hidden_size=hidden_size,
             backbones=backbones,
@@ -129,19 +120,6 @@ def _build_anchor_supervisor(model, tokenizer, finetuning_args, training_args=No
             use_response_only=bool(getattr(finetuning_args, "sam_anchor_use_response_only", True)),
             bce_weight=float(getattr(finetuning_args, "sam_bce_loss_weight", 1.0)),
             dice_weight=float(getattr(finetuning_args, "sam_dice_loss_weight", 1.0)),
-            quantizer_mode=str(getattr(finetuning_args, "sam_quantizer_mode", "none")),
-            quantizer_bottleneck_dim=getattr(finetuning_args, "sam_quantizer_bottleneck_dim", None),
-            quantizer_codebook_size=int(getattr(finetuning_args, "sam_quantizer_codebook_size", 128)),
-            quantizer_commitment_weight=float(getattr(finetuning_args, "quantizer_commitment_weight", 0.25)),
-            quantizer_codebook_weight=float(getattr(finetuning_args, "quantizer_codebook_weight", 1.0)),
-            quantizer_entropy_weight=float(getattr(finetuning_args, "quantizer_entropy_weight", 0.0)),
-            quantizer_warmup_forward_calls=sam_warmup_forward_calls,
-            quantizer_use_residual=not bool(getattr(finetuning_args, "sam_quantizer_non_residual", False)),
-            quantizer_n_splits=int(getattr(finetuning_args, "sam_quantizer_num_splits", 1)),
-            enable_back_projection=bool(getattr(finetuning_args, "enable_sam_backproj", False)),
-            direct_reinject=bool(getattr(finetuning_args, "enable_direct_reinject", False)),
-            visual_token_id=_get_token_id_if_present(tokenizer, "<|visual_token|>"),
-            visual_token_append=bool(getattr(finetuning_args, "enable_visual_token_append", False)),
             enable_object_depth=bool(getattr(finetuning_args, "enable_object_depth", False)),
             object_depth_margin=float(getattr(finetuning_args, "object_depth_margin", 0.1)),
             object_depth_masks_dir=getattr(finetuning_args, "object_depth_masks_dir", None),
@@ -152,7 +130,6 @@ def _build_anchor_supervisor(model, tokenizer, finetuning_args, training_args=No
             dino_queue_size=int(getattr(finetuning_args, "dino_queue_size", 4096)),
             dino_center_ema=bool(getattr(finetuning_args, "dino_center_ema", True)),
             dino_center_momentum=float(getattr(finetuning_args, "dino_center_momentum", 0.99)),
-            dino_use_dedicated_span=bool(getattr(finetuning_args, "dino_use_dedicated_span", False)),
             dino_start_token_id=_get_token_id_if_present(tokenizer, "<|dino_start|>"),
             dino_end_token_id=_get_token_id_if_present(tokenizer, "<|dino_end|>"),
             dino_pad_token_id=_get_token_id_if_present(tokenizer, "<|dino_pad|>"),
@@ -182,7 +159,6 @@ def _build_anchor_supervisor(model, tokenizer, finetuning_args, training_args=No
             gdepth_tokens_per_level=getattr(finetuning_args, "gdepth_tokens_per_level", 1),
             v80_decoder_d_model=int(getattr(finetuning_args, "v80_decoder_d_model", 256)),
             v80_decoder_layers=int(getattr(finetuning_args, "v80_decoder_layers", 2)),
-            v80_learn_queries=bool(getattr(finetuning_args, "v80_learn_queries", False)),
             dino_field_loss_weight=float(getattr(finetuning_args, "dino_field_loss_weight", 1.0)),
             gdino_field_loss_weight=float(getattr(finetuning_args, "gdino_field_loss_weight", 1.0)),
             gdepth_head_mode=str(getattr(finetuning_args, "gdepth_head_mode", "infonce")),
@@ -198,41 +174,6 @@ def _build_anchor_supervisor(model, tokenizer, finetuning_args, training_args=No
             gdepth_da_tau=float(getattr(finetuning_args, "gdepth_da_tau", 0.07)),
             gdepth_da_queue=int(getattr(finetuning_args, "gdepth_da_queue", 4096)),
             gdepth_da_exclude_same_image=bool(getattr(finetuning_args, "gdepth_da_exclude_same_image", True)),
-        )
-
-    depth_branch = None
-    if "depth" in anchor_model_ids:
-        warmup_optimizer_steps = int(getattr(finetuning_args, "depth_quantizer_warmup_steps", 0))
-        accum = int(getattr(training_args, "gradient_accumulation_steps", 1)) if training_args is not None else 1
-        warmup_forward_calls = max(0, warmup_optimizer_steps * accum)
-        depth_branch = DepthBranch(
-            hidden_size=hidden_size,
-            backbones=backbones,
-            depth_token_id=_require_token_id(tokenizer, DEPTH_PAD_TOKEN),
-            depth_start_token_id=_get_token_id_if_present(tokenizer, DEPTH_START_TOKEN),
-            depth_end_token_id=_get_token_id_if_present(tokenizer, DEPTH_END_TOKEN),
-            use_response_only=bool(getattr(finetuning_args, "sam_anchor_use_response_only", True)),
-            quantizer_mode=str(getattr(finetuning_args, "depth_quantizer_mode", "none")),
-            quantizer_bottleneck_dim=getattr(finetuning_args, "depth_quantizer_bottleneck_dim", None),
-            quantizer_codebook_size=int(getattr(finetuning_args, "depth_quantizer_codebook_size", 128)),
-            quantizer_commitment_weight=float(getattr(finetuning_args, "quantizer_commitment_weight", 0.25)),
-            quantizer_codebook_weight=float(getattr(finetuning_args, "quantizer_codebook_weight", 1.0)),
-            quantizer_entropy_weight=float(getattr(finetuning_args, "quantizer_entropy_weight", 0.0)),
-            quantizer_warmup_forward_calls=warmup_forward_calls,
-            quantizer_use_residual=not bool(getattr(finetuning_args, "depth_quantizer_non_residual", False)),
-            quantizer_use_input_norm=bool(getattr(finetuning_args, "quantizer_use_input_norm", False)),
-            quantizer_revival_threshold=float(getattr(finetuning_args, "quantizer_revival_threshold", 0.0)),
-            enable_back_projection=bool(getattr(finetuning_args, "enable_depth_backproj", False)),
-            direct_reinject=bool(getattr(finetuning_args, "enable_direct_reinject", False)),
-            visual_token_id=_get_token_id_if_present(tokenizer, "<|visual_token|>"),
-            visual_token_append=bool(getattr(finetuning_args, "enable_visual_token_append", False)),
-            projector_minimal=bool(getattr(finetuning_args, "depth_projector_minimal", False)),
-            alignment_mode=str(getattr(finetuning_args, "depth_alignment_mode", "mse")),
-            contrastive_tau=float(getattr(finetuning_args, "depth_contrastive_tau", 0.07)),
-            contrastive_queue_size=int(getattr(finetuning_args, "depth_contrastive_queue_size", 1024)),
-            variance_weight=float(getattr(finetuning_args, "depth_variance_weight", 0.0)),
-            center_ema=bool(getattr(finetuning_args, "depth_center_ema", True)),
-            center_momentum=float(getattr(finetuning_args, "depth_center_momentum", 0.99)),
         )
 
     pointer_head = None
@@ -256,55 +197,9 @@ def _build_anchor_supervisor(model, tokenizer, finetuning_args, training_args=No
 
     return AnchorSupervisor(
         sam_branch=sam_branch,
-        depth_branch=depth_branch,
         pointer_head=pointer_head,
         pointer_projector=pointer_projector,
-        sam_quantizer_loss_weight=float(getattr(finetuning_args, "sam_quantizer_loss_weight", 0.0)),
-        sam_prompt_distill_loss_weight=float(getattr(finetuning_args, "sam_prompt_distill_loss_weight", 0.0)),
-        depth_quantizer_loss_weight=float(getattr(finetuning_args, "depth_quantizer_loss_weight", 0.0)),
     )
-
-
-def _build_visual_token_bridge(model, finetuning_args) -> VisualTokenBridge | None:
-    if not bool(
-        getattr(finetuning_args, "enable_visual_token_block", False)
-        or getattr(finetuning_args, "enable_inline_teacher_rerun", False)
-    ):
-        return None
-
-    hidden_size = _infer_model_hidden_size(model)
-    return VisualTokenBridge(
-        hidden_size=hidden_size,
-        total_budget=int(getattr(finetuning_args, "visual_token_total_budget", 6)),
-        depth_budget=int(getattr(finetuning_args, "visual_token_depth_budget", 2)),
-        sam_budget=int(getattr(finetuning_args, "visual_token_sam_budget", 4)),
-        student_mode=str(getattr(finetuning_args, "visual_token_student_mode", "soft")),
-    )
-
-
-def _maybe_extend_visual_code_tokens(model_args, finetuning_args) -> None:
-    tokens_to_add: list[str] = []
-
-    if bool(getattr(finetuning_args, "enable_visual_code_prediction", False)):
-        tokens_to_add.extend(build_visual_code_tokens(
-            int(getattr(finetuning_args, "visual_codebook_size", 128)),
-            prefix=str(getattr(finetuning_args, "visual_code_token_prefix", "vcode")),
-        ))
-
-    if bool(getattr(finetuning_args, "enable_sam_code_prediction", False)):
-        tokens_to_add.extend(build_visual_code_tokens(
-            int(getattr(finetuning_args, "sam_codebook_size", 128)),
-            prefix=str(getattr(finetuning_args, "sam_code_token_prefix", "scode")),
-        ))
-
-    if not tokens_to_add:
-        return
-
-    existing_tokens = list(getattr(model_args, "add_tokens", None) or [])
-    existing_set = set(existing_tokens)
-    missing_tokens = [t for t in tokens_to_add if t not in existing_set]
-    if missing_tokens:
-        model_args.add_tokens = existing_tokens + missing_tokens
 
 
 def run_comt(
@@ -317,7 +212,6 @@ def run_comt(
 ):
     # enable_anchor_tokens=False is allowed for pure-SFT ablations (anchor_supervisor stays None)
 
-    _maybe_extend_visual_code_tokens(model_args, finetuning_args)
     tokenizer_module = load_tokenizer(model_args)
     tokenizer = tokenizer_module["tokenizer"]
     template = get_template_and_fix_tokenizer(tokenizer, data_args)
@@ -327,33 +221,9 @@ def run_comt(
     # build anchor supervisor
     anchor_supervisor = None
     if finetuning_args.anchor_model_id is not None:
-        anchor_supervisor = _build_anchor_supervisor(model, tokenizer, finetuning_args, training_args)
+        anchor_supervisor = _build_anchor_supervisor(model, tokenizer, finetuning_args)
     if finetuning_args.enable_anchor_tokens and anchor_supervisor is None:
         raise ValueError("`anchor_model_id` is required when `enable_anchor_tokens` is enabled.")
-
-    # Warm-start anchor supervisor from a pretrained checkpoint (for two-stage VQ training).
-    # Stage-1 trains with a soft quantizer; stage-2 loads stage-1 weights then enables VQ.
-    pretrained_anchor_path = getattr(finetuning_args, "pretrained_anchor_supervisor_path", None)
-    if pretrained_anchor_path and anchor_supervisor is not None:
-        import os as _os
-        if _os.path.isfile(pretrained_anchor_path):
-            import torch as _torch
-            state_dict = _torch.load(pretrained_anchor_path, map_location="cpu")
-            current_shapes = {k: v.shape for k, v in anchor_supervisor.state_dict().items()}
-            filtered = {k: v for k, v in state_dict.items()
-                        if k in current_shapes and current_shapes[k] == v.shape}
-            skipped = [k for k in state_dict if k not in filtered]
-            missing, unexpected = anchor_supervisor.load_state_dict(filtered, strict=False)
-            logger.info_rank0(
-                f"Anchor supervisor warm-started from: {pretrained_anchor_path} "
-                f"(loaded={len(filtered)}, shape_skipped={skipped}, missing={missing}, unexpected={unexpected})"
-            )
-        else:
-            logger.warning_rank0(
-                f"`pretrained_anchor_supervisor_path` set but file not found: {pretrained_anchor_path}"
-            )
-
-    visual_token_bridge = _build_visual_token_bridge(model, finetuning_args)
 
     if getattr(model, "is_quantized", False) and not training_args.do_train:
         setattr(model, "_hf_peft_config_loaded", True)  # hack here: make model compatible with prediction
@@ -432,7 +302,6 @@ def run_comt(
 
     trainer = CoMTTrainer(
         anchor_supervisor=anchor_supervisor if finetuning_args.enable_anchor_tokens else None,
-        visual_token_bridge=visual_token_bridge,
         model=model,
         args=training_args,
         finetuning_args=finetuning_args,

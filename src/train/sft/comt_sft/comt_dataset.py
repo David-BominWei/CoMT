@@ -47,19 +47,6 @@ SAM_TASK_TOKEN_PATTERN = re.compile(
 SAM_SPAN_PATTERN = re.compile(
     re.escape(SAM_START_TOKEN) + r"(.*?)" + re.escape(SAM_END_TOKEN), flags=re.DOTALL
 )
-DEPTH_SPAN_PATTERN = re.compile(
-    re.escape(DEPTH_START_TOKEN) + r"(.*?)" + re.escape(DEPTH_END_TOKEN), flags=re.DOTALL
-)
-# Trailing text owned by a per-object SAM span when append_visual_tokens / dino spans are on:
-# optional VT carriers, then optionally the object's dedicated DINO span + its VT carriers.
-# Used by _drop_extra_sam_anchor_groups so dropping a SAM span also drops its DINO sidecar
-# (an orphan DINO span would break the 1:1 SAM-group <-> DINO-span alignment).
-SAM_SPAN_TAIL_PATTERN = re.compile(
-    r"(?:" + re.escape(VISUAL_TOKEN) + r")*"
-    + r"(?:" + re.escape(DINO_START_TOKEN) + r".*?" + re.escape(DINO_END_TOKEN)
-    + r"(?:" + re.escape(VISUAL_TOKEN) + r")*)?",
-    flags=re.DOTALL,
-)
 
 TOKEN_TO_SPECIAL_SPAN = {
     "<segment>": SAM_START_TOKEN + SAM_PAD_TOKEN * DEFAULT_SAM_TASK_TOKEN_COUNT + SAM_END_TOKEN,
@@ -75,183 +62,10 @@ TOKEN_TO_SPECIAL_SPAN = {
 }
 
 
-def build_sam_span(sam_pad_count: int, append_visual_tokens: bool = False):
+def build_sam_span(sam_pad_count: int):
     sam_pad_count = max(0, int(sam_pad_count))
-    span = SAM_START_TOKEN + (SAM_PAD_TOKEN * sam_pad_count) + SAM_END_TOKEN
-    if append_visual_tokens and sam_pad_count > 0:
-        span += VISUAL_TOKEN * sam_pad_count
-    return span
+    return SAM_START_TOKEN + (SAM_PAD_TOKEN * sam_pad_count) + SAM_END_TOKEN
 
-
-def build_depth_span(depth_pad_count: int, append_visual_tokens: bool = False):
-    depth_pad_count = max(0, int(depth_pad_count))
-    span = DEPTH_START_TOKEN + (DEPTH_PAD_TOKEN * depth_pad_count) + DEPTH_END_TOKEN
-    if append_visual_tokens and depth_pad_count > 0:
-        span += VISUAL_TOKEN * depth_pad_count
-    return span
-
-
-def build_dino_span(dino_pad_count: int, append_visual_tokens: bool = False):
-    dino_pad_count = max(0, int(dino_pad_count))
-    span = DINO_START_TOKEN + (DINO_PAD_TOKEN * dino_pad_count) + DINO_END_TOKEN
-    if append_visual_tokens and dino_pad_count > 0:
-        span += VISUAL_TOKEN * dino_pad_count
-    return span
-
-
-def get_visual_code_token_width(codebook_size: int) -> int:
-    if int(codebook_size) < 1:
-        raise ValueError("`codebook_size` must be >= 1.")
-    return max(3, len(str(int(codebook_size) - 1)))
-
-
-def format_visual_code_token(code_id: int, *, codebook_size: int, prefix: str = "vcode") -> str:
-    prefix = str(prefix).strip().lower()
-    if prefix == "":
-        raise ValueError("`prefix` must be non-empty.")
-    if int(code_id) < 0 or int(code_id) >= int(codebook_size):
-        raise ValueError(f"`code_id` must be in [0, {int(codebook_size) - 1}], got {code_id}.")
-    width = get_visual_code_token_width(int(codebook_size))
-    return f"<|{prefix}_{int(code_id):0{width}d}|>"
-
-
-def _normalize_depth_code_groups(depth_code_ids, *, tokens_per_group: int) -> list[list[int]]:
-    tokens_per_group = max(1, int(tokens_per_group))
-    if depth_code_ids is None:
-        return []
-    if isinstance(depth_code_ids, (int, np.integer)):
-        return [[int(depth_code_ids)]]
-    if isinstance(depth_code_ids, (list, tuple)):
-        if len(depth_code_ids) == 0:
-            return []
-        if all(not isinstance(item, (list, tuple)) for item in depth_code_ids):
-            flat_ids = [int(item) for item in depth_code_ids]
-            if tokens_per_group == 1:
-                return [[code_id] for code_id in flat_ids]
-            if len(flat_ids) % tokens_per_group != 0:
-                raise ValueError(
-                    f"`depth_code_ids` length {len(flat_ids)} is not divisible by `tokens_per_group={tokens_per_group}`."
-                )
-            return [
-                flat_ids[start : start + tokens_per_group]
-                for start in range(0, len(flat_ids), tokens_per_group)
-            ]
-
-        groups: list[list[int]] = []
-        for group in depth_code_ids:
-            if isinstance(group, (list, tuple)):
-                groups.append([int(item) for item in group])
-            else:
-                groups.append([int(group)])
-        return groups
-
-    raise TypeError(f"Unsupported `depth_code_ids` type: {type(depth_code_ids).__name__}.")
-
-
-def build_depth_code_span(
-    code_ids: list[int],
-    *,
-    codebook_size: int,
-    code_token_prefix: str = "vcode",
-    keep_anchor_pad: bool = True,
-    depth_pad_count: int = DEFAULT_DEPTH_TASK_TOKEN_COUNT,
-) -> str:
-    body_parts: list[str] = []
-    if keep_anchor_pad:
-        body_parts.append(DEPTH_PAD_TOKEN * max(1, int(depth_pad_count)))
-    body_parts.extend(
-        format_visual_code_token(code_id, codebook_size=codebook_size, prefix=code_token_prefix)
-        for code_id in code_ids
-    )
-    return DEPTH_START_TOKEN + "".join(body_parts) + DEPTH_END_TOKEN
-
-
-def build_sam_code_span(
-    code_ids: list[int],
-    *,
-    codebook_size: int,
-    code_token_prefix: str = "scode",
-) -> str:
-    """Build a SAM span containing only discrete code tokens — no <|sam_pad|> tokens.
-    Used for stage-2 training so the SAM branch is fully disabled and gradients flow
-    only through the autoregressive code prediction loss."""
-    body = "".join(
-        format_visual_code_token(code_id, codebook_size=codebook_size, prefix=code_token_prefix)
-        for code_id in code_ids
-    )
-    return SAM_START_TOKEN + body + SAM_END_TOKEN
-
-
-def replace_sam_anchor_spans_with_code_spans(
-    text: str,
-    sam_code_ids,
-    *,
-    codebook_size: int,
-    code_token_prefix: str = "scode",
-    tokens_per_group: int = 4,
-) -> str:
-    """Replace every <|sam_start|>...<|sam_end|> span with code-only spans.
-    <|sam_pad|> tokens are deliberately omitted so the SAM branch receives no hidden
-    states in stage-2 — the codebook cannot drift, and extracted code labels stay valid."""
-    if not isinstance(text, str) or text == "":
-        return text
-
-    code_groups = _normalize_depth_code_groups(sam_code_ids, tokens_per_group=tokens_per_group)
-    if len(code_groups) == 0:
-        return text
-
-    group_index = 0
-
-    def _replace_span(_match):
-        nonlocal group_index
-        if group_index >= len(code_groups):
-            return _match.group(0)
-        replacement = build_sam_code_span(
-            code_groups[group_index],
-            codebook_size=codebook_size,
-            code_token_prefix=code_token_prefix,
-        )
-        group_index += 1
-        return replacement
-
-    return SAM_SPAN_PATTERN.sub(_replace_span, text)
-
-
-def replace_depth_anchor_spans_with_code_spans(
-    text: str,
-    depth_code_ids,
-    *,
-    codebook_size: int,
-    code_token_prefix: str = "vcode",
-    tokens_per_group: int = 1,
-    keep_anchor_pad: bool = True,
-) -> str:
-    if not isinstance(text, str) or text == "":
-        return text
-
-    code_groups = _normalize_depth_code_groups(depth_code_ids, tokens_per_group=tokens_per_group)
-    if len(code_groups) == 0:
-        return text
-
-    group_index = 0
-
-    def _replace_span(_match):
-        nonlocal group_index
-        if group_index >= len(code_groups):
-            return _match.group(0)
-        original_body = _match.group(1)
-        depth_pad_count = max(1, int(original_body.count(DEPTH_PAD_TOKEN))) if keep_anchor_pad else 0
-        replacement = build_depth_code_span(
-            code_groups[group_index],
-            codebook_size=codebook_size,
-            code_token_prefix=code_token_prefix,
-            keep_anchor_pad=keep_anchor_pad,
-            depth_pad_count=depth_pad_count,
-        )
-        group_index += 1
-        return replacement
-
-    return DEPTH_SPAN_PATTERN.sub(_replace_span, text)
 
 def replace_task_tokens_with_anchor_spans(text, sam_tokens_per_mask=DEFAULT_SAM_TASK_TOKEN_COUNT):
     sam_anchor_span = build_sam_span(max(1, int(sam_tokens_per_mask)))
@@ -271,9 +85,6 @@ def replace_task_tokens_with_dynamic_anchor_spans(
     allow_zero_tokens=False,
     sam_anchor_unit_span_per_mask=False,
     sam_tokens_per_mask=4,
-    append_visual_tokens=False,
-    append_dino_span=False,
-    dino_tokens_per_mask=DEFAULT_DINO_TASK_TOKEN_COUNT,
 ):
     if text is None:
         return text
@@ -305,17 +116,10 @@ def replace_task_tokens_with_dynamic_anchor_spans(
         if sam_n <= 0:
             return ""
         if not sam_anchor_unit_span_per_mask:
-            span = build_sam_span(sam_n * sam_tokens_per_mask, append_visual_tokens=append_visual_tokens)
-            if append_dino_span:
-                span += build_dino_span(dino_tokens_per_mask, append_visual_tokens=append_visual_tokens)
-            return span
+            return build_sam_span(sam_n * sam_tokens_per_mask)
 
-        # One SAM span per mask; with append_dino_span each object also gets a dedicated DINO
-        # span (own pad latents) right after its SAM span -> 1:1 aligned by sequence order.
-        unit = build_sam_span(sam_tokens_per_mask, append_visual_tokens=append_visual_tokens)
-        if append_dino_span:
-            unit += build_dino_span(dino_tokens_per_mask, append_visual_tokens=append_visual_tokens)
-        return unit * int(sam_n)
+        # One SAM span per mask.
+        return build_sam_span(sam_tokens_per_mask) * int(sam_n)
 
     return sam_pattern.sub(_replace_sam, text)
     
@@ -334,12 +138,10 @@ def get_anchor_token(anchor_model_id):
         anchor_key = anchor_model.lower()
         if anchor_key == "sam3":
             anchor_tokens.append(SAM_PAD_TOKEN)
-        elif anchor_key == "depth":
-            anchor_tokens.append(DEPTH_PAD_TOKEN)
         elif anchor_key:
             raise ValueError(
                 f"Unsupported anchor model/token `{anchor_model}`. "
-                "Only `sam3` and `depth` are supported."
+                "Only `sam3` is supported."
             )
     return anchor_tokens
     
@@ -398,9 +200,6 @@ class CoMTDataset(Dataset):
         self.sam_dynamic_max_tokens = max(
             self.sam_dynamic_min_tokens, int(getattr(finetuning_args, "sam_dynamic_max_tokens", 32))
         )
-        self.sam_dynamic_one_token_per_object = bool(
-            getattr(finetuning_args, "sam_dynamic_one_token_per_object", False)
-        )
         self.sam_anchor_unit_span_per_mask = bool(
             getattr(finetuning_args, "sam_anchor_unit_span_per_mask", True)
         )
@@ -417,21 +216,6 @@ class CoMTDataset(Dataset):
         self._sam_ignore_legacy_token_counts_warned = 0
         self.sam3_max_masks_per_object = max(1, int(getattr(finetuning_args, "sam3_max_masks_per_object", 8)))
         self.sam_precomputed_masks_required = bool(getattr(finetuning_args, "sam_precomputed_masks_required", False))
-        self.enable_visual_token_append = bool(getattr(finetuning_args, "enable_visual_token_append", False))
-        # Approach A: emit a dedicated per-object DINO span (own pad latents) after each SAM span.
-        self.enable_dino_span = bool(getattr(finetuning_args, "enable_dino_span", False))
-        self.dino_tokens_per_mask = max(1, int(getattr(finetuning_args, "dino_tokens_per_mask", DEFAULT_DINO_TASK_TOKEN_COUNT)))
-        self.enable_visual_code_prediction = bool(getattr(finetuning_args, "enable_visual_code_prediction", False))
-        self.visual_codebook_size = max(1, int(getattr(finetuning_args, "visual_codebook_size", 128)))
-        self.visual_code_token_prefix = str(getattr(finetuning_args, "visual_code_token_prefix", "vcode")).strip().lower()
-        self.depth_code_tokens_per_group = max(1, int(getattr(finetuning_args, "depth_code_tokens_per_group", 1)))
-        self.depth_code_field = str(getattr(finetuning_args, "depth_code_field", "depth_code_ids")).strip()
-        self.visual_code_keep_anchor_pad = bool(getattr(finetuning_args, "visual_code_keep_anchor_pad", True))
-        self.enable_sam_code_prediction = bool(getattr(finetuning_args, "enable_sam_code_prediction", False))
-        self.sam_codebook_size = max(1, int(getattr(finetuning_args, "sam_codebook_size", 128)))
-        self.sam_code_token_prefix = str(getattr(finetuning_args, "sam_code_token_prefix", "scode")).strip().lower()
-        self.sam_code_tokens_per_group = max(1, int(getattr(finetuning_args, "sam_code_tokens_per_group", 4)))
-        self.sam_code_field = str(getattr(finetuning_args, "sam_code_field", "sam_code_ids")).strip()
         _ = training_args
         _ = comt_stage
         self.list_data_dict = list_data_dict
@@ -694,39 +478,6 @@ class CoMTDataset(Dataset):
 
         return None
 
-    def _infer_object_count_for_dynamic_sam(
-        self,
-        exact_tokens_per_seg,
-        sam3_segment_prompts,
-        assistant_text,
-        sam3_text_prompts,
-        sam3_exact_tokens_per_image,
-        num_image_files,
-    ):
-        exact_seq = self._normalize_exact_sam_sequence(exact_tokens_per_seg)
-        if exact_seq is not None and len(exact_seq) > 0:
-            return len(exact_seq)
-
-        if sam3_segment_prompts is not None:
-            seg_prompts = self._collect_prompt_texts_keep_order(sam3_segment_prompts)
-            if len(seg_prompts) > 0:
-                return len(seg_prompts)
-
-        if isinstance(assistant_text, str):
-            marker_count = len(SAM_TASK_TOKEN_PATTERN.findall(assistant_text))
-            if marker_count > 0:
-                return marker_count
-
-        prompt_count = len(self._collect_prompt_texts_keep_order(sam3_text_prompts))
-        if prompt_count > 0:
-            return prompt_count
-
-        per_image_counts = self._normalize_exact_sam_counts(sam3_exact_tokens_per_image, num_image_files)
-        if per_image_counts is not None and len(per_image_counts) > 0:
-            return int(sum(per_image_counts))
-
-        return None
-
     def _resolve_dynamic_sam_counts_for_token_only(
         self,
         sam3_exact_tokens_per_seg,
@@ -736,18 +487,6 @@ class CoMTDataset(Dataset):
         assistant_text,
         num_image_files,
     ):
-        if self.sam_dynamic_one_token_per_object:
-            object_count = self._infer_object_count_for_dynamic_sam(
-                exact_tokens_per_seg=sam3_exact_tokens_per_seg,
-                sam3_segment_prompts=sam3_segment_prompts,
-                assistant_text=assistant_text,
-                sam3_text_prompts=sam3_text_prompts,
-                sam3_exact_tokens_per_image=sam3_exact_tokens_per_image,
-                num_image_files=num_image_files,
-            )
-            if object_count is None or object_count <= 0:
-                object_count = self.sam_dynamic_min_tokens
-            return [1] * int(object_count)
 
         sam_counts = self._normalize_exact_sam_sequence(sam3_exact_tokens_per_seg)
         if sam_counts is None:
@@ -937,13 +676,6 @@ class CoMTDataset(Dataset):
             out_parts.append(text[last:s])
             if not drop_this:
                 out_parts.append(text[s:e])
-            elif self.enable_dino_span or self.enable_visual_token_append:
-                # A dropped SAM span must take its sidecar with it (VT carriers + the object's
-                # dedicated DINO span + its VT carriers), else an orphan DINO span breaks the
-                # 1:1 SAM-group <-> DINO-span alignment the branch relies on.
-                tail = SAM_SPAN_TAIL_PATTERN.match(text, e)
-                if tail is not None:
-                    e = tail.end()
             last = e
 
         out_parts.append(text[last:])
@@ -1011,15 +743,6 @@ class CoMTDataset(Dataset):
                                 f"(actual={group_lengths[:8]}, expected={expected_lengths[:8]})"
                             )
 
-        if self.sam_dynamic_one_token_per_object and len(group_lengths) > 0:
-            expected_group_len = self.sam_tokens_per_mask if self.sam_anchor_unit_span_per_mask else 1
-            non_one = [i for i, n in enumerate(group_lengths) if int(n) != int(expected_group_len)]
-            if non_one:
-                errors.append(
-                    f"one-token-per-object mode violated at indices {non_one[:8]} "
-                    f"(expected_group_len={expected_group_len})"
-                )
-
         if isinstance(user_text_after, str):
             user_marker_count = len(SAM_TASK_TOKEN_PATTERN.findall(user_text_after))
             if user_marker_count > 0:
@@ -1063,16 +786,6 @@ class CoMTDataset(Dataset):
             new_content = [sources['conversations'][0]['value'], sources['conversations'][1]['value']]
         else:
             new_content = [sources['content'][0]['value'], sources['content'][1]['value']]
-
-        depth_code_ids = sources.get(self.depth_code_field)
-        if depth_code_ids is None:
-            depth_code_ids = (
-                sources.get("depth_code_ids")
-                or sources.get("visual_depth_code_ids")
-                or sources.get("depth_code_tokens")
-            )
-
-        sam_code_ids = sources.get(self.sam_code_field) or sources.get("sam_code_ids")
 
         tool_usage_label = str(sources.get("tool_usage_label") or "").strip().upper()
         assistant_has_sam_marker = bool(SAM_TASK_TOKEN_PATTERN.findall(new_content[1]))
@@ -1227,9 +940,6 @@ class CoMTDataset(Dataset):
                 allow_zero_tokens=self.sam_allow_zero_tokens,
                 sam_anchor_unit_span_per_mask=self.sam_anchor_unit_span_per_mask,
                 sam_tokens_per_mask=self.sam_tokens_per_mask,
-                append_visual_tokens=self.enable_visual_token_append,
-                append_dino_span=self.enable_dino_span,
-                dino_tokens_per_mask=self.dino_tokens_per_mask,
             )
             new_content[1] = replace_task_tokens_with_dynamic_anchor_spans(
                 new_content[1],
@@ -1238,9 +948,6 @@ class CoMTDataset(Dataset):
                 allow_zero_tokens=self.sam_allow_zero_tokens,
                 sam_anchor_unit_span_per_mask=self.sam_anchor_unit_span_per_mask,
                 sam_tokens_per_mask=self.sam_tokens_per_mask,
-                append_visual_tokens=self.enable_visual_token_append,
-                append_dino_span=self.enable_dino_span,
-                dino_tokens_per_mask=self.dino_tokens_per_mask,
             )
             if self.sam_drop_extra_anchor_groups:
                 keep_groups = self._expected_sam_anchor_group_count(expected_segment_count, sam_counts)
@@ -1278,32 +985,12 @@ class CoMTDataset(Dataset):
                 new_content[1], sam_tokens_per_mask=self.sam_tokens_per_mask
             )
             sam_counts_for_training = None
-
-        if self.enable_visual_code_prediction:
-            new_content[1] = replace_depth_anchor_spans_with_code_spans(
-                new_content[1],
-                depth_code_ids,
-                codebook_size=self.visual_codebook_size,
-                code_token_prefix=self.visual_code_token_prefix,
-                tokens_per_group=self.depth_code_tokens_per_group,
-                keep_anchor_pad=self.visual_code_keep_anchor_pad,
-            )
-
-        if self.enable_sam_code_prediction:
-            new_content[1] = replace_sam_anchor_spans_with_code_spans(
-                new_content[1],
-                sam_code_ids,
-                codebook_size=self.sam_codebook_size,
-                code_token_prefix=self.sam_code_token_prefix,
-                tokens_per_group=self.sam_code_tokens_per_group,
-            )
-            
         if new_content[0].count('<image>') != num_image_files:
             new_content[0] = new_content[0].replace('<image>', '') # removed all
             new_content[0] = '<image>' * num_image_files + new_content[0] # add correct number at the beginning
 
         # v49 pointer supervision: 1-based final-tag index per <point> occurrence (text order)
-        # -> 0-based SAM-span ordinal, matching extract_sam_token_groups span order.
+        # -> 0-based SAM-span ordinal, matching the order of the SAM spans in the text.
         pointer_targets = sources.get('v49_pointer_tag_idx')
         if isinstance(pointer_targets, list) and pointer_targets:
             pointer_targets = [int(t) - 1 for t in pointer_targets if int(t) >= 1]

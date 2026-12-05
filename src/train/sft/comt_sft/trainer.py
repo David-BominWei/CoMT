@@ -63,9 +63,6 @@ DEPTH_PAD_TOKEN = "<|depth_pad|>"
 DINO_START_TOKEN = "<|dino_start|>"
 DINO_END_TOKEN = "<|dino_end|>"
 DINO_PAD_TOKEN = "<|dino_pad|>"
-VT_START_TOKEN = "<|vt_start|>"
-VT_END_TOKEN = "<|vt_end|>"
-VT_PAD_TOKEN = "<|vt_pad|>"
 VISUAL_TOKEN = "<|visual_token|>"
 
 
@@ -463,7 +460,6 @@ class CoMTTrainer(Seq2SeqTrainer):
         anchor_supervisor,
         finetuning_args: "FinetuningArguments",
         processor: Optional["ProcessorMixin"],
-        visual_token_bridge=None,
         model_args: Optional["ModelArguments"] = None,
         gen_kwargs: Optional[dict[str, Any]] = None,
         **kwargs,
@@ -531,22 +527,11 @@ class CoMTTrainer(Seq2SeqTrainer):
         if model_args is not None and model_args.fp8 and hasattr(self, "accelerator"):
             verify_fp8_status(self.accelerator, model_args)
             
-        self._only_update_new_token_rows = getattr(finetuning_args, "apply_embed_lr", False)
-        if self._only_update_new_token_rows:
-            logger.info_rank0("CustomSeq2SeqTrainer: only updating new token rows in embedding/lm_head.")
         
-        self._new_token_ids = None
-        if self._only_update_new_token_rows:
-            self._new_token_ids = self._build_new_token_ids()
-            
         self.model_args = model_args
         self._last_wandb_step = -1
         self._anchor_special_token_ids = None
-        self._visual_placeholder_token_ids = None
         self._qwen_vl_recompute_position_ids_logged = False
-        self.visual_token_bridge = visual_token_bridge
-        if self.visual_token_bridge is not None and hasattr(self, "accelerator") and self.accelerator is not None:
-            self.visual_token_bridge.to(self.accelerator.device)
         self.anchor_supervisor = anchor_supervisor
         if self.anchor_supervisor is not None:
             if getattr(self.finetuning_args, "finetuning_type", None) == "lora":
@@ -591,9 +576,9 @@ class CoMTTrainer(Seq2SeqTrainer):
 
         Qwen3-VL's embedding table is over-provisioned (151936 rows vs 151669 actual tokens).
         The phantom rows contain arbitrary values; some happen to equal <|image_pad|>'s
-        embedding in bfloat16.  When stage-2 assigns dcode token IDs to those phantom rows,
-        the backproj pass (which passes inputs_embeds without input_ids) triggers false-positive
-        image-token matches in get_placeholder_mask(), causing a 'tokens != features' crash.
+        embedding in bfloat16.  An added token that lands on such a row would be matched as an
+        image token by get_placeholder_mask() whenever a forward is given inputs_embeds without
+        input_ids, causing a 'tokens != features' crash.
         """
         try:
             config = getattr(self.model, "config", None)
@@ -708,342 +693,6 @@ class CoMTTrainer(Seq2SeqTrainer):
             anchor_model = anchor_model.module
         return anchor_model
 
-    def _visual_token_block_requested(self) -> bool:
-        return bool(
-            getattr(self.finetuning_args, "enable_visual_token_block", False)
-            and self.visual_token_bridge is not None
-        )
-
-    def _inline_teacher_rerun_requested(self) -> bool:
-        return bool(
-            getattr(self.finetuning_args, "enable_inline_teacher_rerun", False)
-            and self.visual_token_bridge is not None
-            and self.anchor_supervisor is not None
-            and getattr(self.finetuning_args, "enable_anchor_tokens", False)
-        )
-
-    def _inline_usage_ablation_requested(self) -> bool:
-        return bool(
-            getattr(self.finetuning_args, "enable_inline_usage_ablation", False)
-            and self.anchor_supervisor is not None
-            and getattr(self.finetuning_args, "enable_anchor_tokens", False)
-        )
-
-    def _should_run_inline_usage_ablation(self) -> bool:
-        if not self._inline_usage_ablation_requested():
-            return False
-        interval = max(1, int(getattr(self.finetuning_args, "inline_usage_ablation_interval", 1)))
-        current_step = int(getattr(getattr(self, "state", None), "global_step", 0))
-        return ((current_step + 1) % interval) == 0
-
-    def _ground_pressure_weights(self):
-        """Return (mu, lambda): main image-CE weight and inject-only (v34) CE weight for the current step.
-        Curve: warmup(mu=1) -> ramp mu down / lambda up -> hold peak -> relax mu up / lambda down to floor."""
-        fa = self.finetuning_args
-        lam_default = float(getattr(fa, "v34_inject_ce_weight", 1.0))
-        if not bool(getattr(fa, "enable_ground_pressure", False)):
-            return 1.0, lam_default
-        step = int(getattr(getattr(self, "state", None), "global_step", 0))
-        warm = int(getattr(fa, "ground_pressure_warmup_steps", 200))
-        ramp = max(1, int(getattr(fa, "ground_pressure_ramp_steps", 300)))
-        hold = int(getattr(fa, "ground_pressure_hold_steps", 600))
-        mu_min = float(getattr(fa, "ground_pressure_mu_min", 0.1))
-        mu_fin = float(getattr(fa, "ground_pressure_mu_final", 1.0))
-        lam_max = float(getattr(fa, "ground_pressure_lambda_max", 2.0))
-        lam_flr = float(getattr(fa, "ground_pressure_lambda_floor", 1.0))
-        if step < warm:
-            return 1.0, lam_default
-        t = step - warm
-        if t < ramp:                                   # ramp DOWN mu, UP lambda
-            f = t / ramp
-            return 1.0 - f * (1.0 - mu_min), lam_default + f * (lam_max - lam_default)
-        t -= ramp
-        if t < hold:                                   # hold peak pressure
-            return mu_min, lam_max
-        t -= hold
-        if t < ramp:                                   # relax: mu back up, lambda down to floor
-            f = t / ramp
-            return mu_min + f * (mu_fin - mu_min), lam_max - f * (lam_max - lam_flr)
-        return mu_fin, lam_flr                         # persistent floor
-
-    def _build_visual_token_block(self, *args, **kwargs):
-        anchor_out = kwargs.get("anchor_out")
-        if anchor_out is None:
-            return None
-
-        visual_depth_latents = anchor_out.get("visual_depth_latents")
-        visual_sam_latents = anchor_out.get("visual_sam_latents")
-        if visual_depth_latents is None or visual_sam_latents is None:
-            return None
-        if len(visual_depth_latents) != len(visual_sam_latents):
-            raise ValueError(
-                "Visual token export lists must have matching batch size, got "
-                f"{len(visual_depth_latents)} depth samples and {len(visual_sam_latents)} SAM samples."
-            )
-
-        teacher_mode = str(getattr(self.finetuning_args, "visual_token_teacher_mode", "continuous")).strip().lower()
-        per_sample_tokens = []
-        for depth_tokens, sam_tokens in zip(visual_depth_latents, visual_sam_latents, strict=True):
-            if teacher_mode == "continuous":
-                sample_tokens = self.visual_token_bridge.forward_teacher(
-                    depth_tokens=depth_tokens,
-                    sam_tokens=sam_tokens,
-                )
-            else:
-                raise ValueError(f"Unsupported visual teacher mode for v14A: {teacher_mode!r}.")
-            per_sample_tokens.append(sample_tokens)
-
-        if len(per_sample_tokens) == 0:
-            hidden_size = int(getattr(self.visual_token_bridge, "hidden_size", 0))
-            total_budget = int(getattr(self.visual_token_bridge, "total_budget", 0))
-            return self.visual_token_bridge.null_token.new_zeros((0, total_budget, hidden_size))
-        return torch.stack(per_sample_tokens, dim=0)
-
-    def _get_visual_placeholder_token_ids(self) -> dict[str, Optional[int]]:
-        cached_ids = getattr(self, "_visual_placeholder_token_ids", None)
-        if cached_ids is not None:
-            return cached_ids
-
-        cached_ids = {
-            "vt_start": self._resolve_special_token_id(VT_START_TOKEN),
-            "vt_pad": self._resolve_special_token_id(VT_PAD_TOKEN),
-            "vt_end": self._resolve_special_token_id(VT_END_TOKEN),
-        }
-        self._visual_placeholder_token_ids = cached_ids
-        return cached_ids
-
-    def _replace_visual_placeholder_embeddings(
-        self,
-        inputs_embeds: Optional[torch.Tensor],
-        input_ids: Optional[torch.Tensor],
-        visual_tokens: Optional[torch.Tensor],
-    ) -> Optional[torch.Tensor]:
-        if inputs_embeds is None or input_ids is None or visual_tokens is None:
-            return inputs_embeds
-        if visual_tokens.dim() == 2:
-            visual_tokens = visual_tokens.unsqueeze(0)
-
-        token_ids = self._get_visual_placeholder_token_ids()
-        missing = [name for name, token_id in token_ids.items() if token_id is None]
-        if missing:
-            raise ValueError(
-                "Missing visual placeholder special tokens required for runtime reinjection: " + ", ".join(missing)
-            )
-
-        vt_start_id = int(token_ids["vt_start"])
-        vt_pad_id = int(token_ids["vt_pad"])
-        vt_end_id = int(token_ids["vt_end"])
-        total_budget = int(getattr(self.finetuning_args, "visual_token_total_budget", int(visual_tokens.size(1))))
-
-        replaced_embeds = inputs_embeds.clone()
-        batch_size = int(input_ids.size(0))
-        if int(visual_tokens.size(0)) != batch_size:
-            raise ValueError(
-                f"Visual token block batch size must match `input_ids`, got {int(visual_tokens.size(0))} "
-                f"visual samples and {batch_size} input rows."
-            )
-
-        for sample_idx in range(batch_size):
-            sample_ids = input_ids[sample_idx]
-            sample_pad_positions = torch.nonzero(sample_ids == vt_pad_id, as_tuple=False).flatten()
-            if int(sample_pad_positions.numel()) != total_budget:
-                raise ValueError(
-                    "Each sample must contain exactly `visual_token_total_budget` `<|vt_pad|>` placeholders, got "
-                    f"{int(sample_pad_positions.numel())} for sample {sample_idx} and budget {total_budget}."
-                )
-
-            sample_start_positions = torch.nonzero(sample_ids == vt_start_id, as_tuple=False).flatten()
-            sample_end_positions = torch.nonzero(sample_ids == vt_end_id, as_tuple=False).flatten()
-            if int(sample_start_positions.numel()) != 1 or int(sample_end_positions.numel()) != 1:
-                raise ValueError(
-                    "Each sample must contain exactly one `<|vt_start|>` and one `<|vt_end|>` token for v14A "
-                    f"runtime replacement, got start={int(sample_start_positions.numel())}, "
-                    f"end={int(sample_end_positions.numel())} on sample {sample_idx}."
-                )
-            if int(sample_start_positions[0].item()) >= int(sample_pad_positions[0].item()) or int(
-                sample_pad_positions[-1].item()
-            ) >= int(sample_end_positions[0].item()):
-                raise ValueError(
-                    f"Visual placeholder block must be ordered as `<|vt_start|> <|vt_pad|>* <|vt_end|>` "
-                    f"for sample {sample_idx}."
-                )
-
-            replaced_embeds[sample_idx, sample_pad_positions, :] = visual_tokens[sample_idx].to(
-                device=replaced_embeds.device,
-                dtype=replaced_embeds.dtype,
-            )
-
-        return replaced_embeds
-
-    def _select_visual_kl_positions(
-        self,
-        input_ids: Optional[torch.Tensor],
-        labels: Optional[torch.Tensor] = None,
-        vt_end_id: Optional[int] = None,
-    ) -> Optional[torch.Tensor]:
-        # Phase 0 intentionally keeps this as a no-op.
-        return None
-
-    @staticmethod
-    def _find_active_anchor_pad_spans(
-        input_ids: torch.Tensor,
-        *,
-        start_id: Optional[int],
-        end_id: Optional[int],
-        pad_id: Optional[int],
-        labels: Optional[torch.Tensor] = None,
-        use_response_only: bool = True,
-    ) -> list[list[torch.Tensor]]:
-        if start_id is None or end_id is None or pad_id is None:
-            return [[] for _ in range(int(input_ids.size(0)))]
-
-        batch_spans: list[list[torch.Tensor]] = []
-        for sample_idx in range(int(input_ids.size(0))):
-            sample_ids = input_ids[sample_idx]
-            sample_labels = labels[sample_idx] if labels is not None else None
-            valid_mask = None
-            if use_response_only and sample_labels is not None:
-                valid_mask = sample_labels.ne(IGNORE_INDEX)
-
-            seq_len = int(sample_ids.size(0))
-            spans: list[torch.Tensor] = []
-            pos = 0
-            while pos < seq_len:
-                if int(sample_ids[pos].item()) != int(start_id):
-                    pos += 1
-                    continue
-
-                end_pos = pos + 1
-                while end_pos < seq_len and int(sample_ids[end_pos].item()) != int(end_id):
-                    end_pos += 1
-                if end_pos >= seq_len:
-                    break
-
-                span_valid = True
-                if valid_mask is not None:
-                    span_valid = bool(valid_mask[pos].item()) or bool(valid_mask[end_pos].item())
-                    if not span_valid and end_pos > pos + 1:
-                        span_valid = bool(valid_mask[pos + 1 : end_pos].any().item())
-
-                if span_valid:
-                    span_ids = sample_ids[pos + 1 : end_pos]
-                    local_pad = torch.nonzero(span_ids == int(pad_id), as_tuple=False).flatten()
-                    if local_pad.numel() > 0:
-                        pad_positions = local_pad + (pos + 1)
-                        if valid_mask is not None:
-                            pad_positions = pad_positions[valid_mask.index_select(0, pad_positions)]
-                        if pad_positions.numel() > 0:
-                            spans.append(pad_positions)
-
-                pos = end_pos + 1
-
-            batch_spans.append(spans)
-
-        return batch_spans
-
-    def _replace_inline_anchor_embeddings(
-        self,
-        inputs_embeds: Optional[torch.Tensor],
-        input_ids: Optional[torch.Tensor],
-        labels: Optional[torch.Tensor],
-        anchor_out: Optional[dict[str, Any]],
-    ) -> Optional[torch.Tensor]:
-        if inputs_embeds is None or input_ids is None or anchor_out is None or self.visual_token_bridge is None:
-            return inputs_embeds
-
-        active_spans = self._get_active_inline_anchor_pad_spans(input_ids=input_ids, labels=labels)
-        if active_spans is None:
-            return inputs_embeds
-        sam_spans = active_spans["sam"]
-        depth_spans = active_spans["depth"]
-
-        visual_sam_latents = anchor_out.get("visual_sam_latents") or [None] * int(input_ids.size(0))
-        visual_depth_latents = anchor_out.get("visual_depth_latents") or [None] * int(input_ids.size(0))
-        if len(visual_sam_latents) != int(input_ids.size(0)) or len(visual_depth_latents) != int(input_ids.size(0)):
-            raise ValueError("Inline visual-latent exports must match the batch size.")
-
-        mix_alpha = float(getattr(self.finetuning_args, "inline_teacher_mix_alpha", 0.1))
-        teacher_mode = str(getattr(self.finetuning_args, "inline_teacher_mode", "residual_mix")).strip().lower()
-        if teacher_mode != "residual_mix":
-            raise ValueError(f"Unsupported inline teacher mode: {teacher_mode!r}.")
-
-        replaced_embeds = inputs_embeds.clone()
-        for sample_idx in range(int(input_ids.size(0))):
-            teacher_states = self.visual_token_bridge.build_teacher_inline_states(
-                depth_tokens=visual_depth_latents[sample_idx],
-                sam_tokens=visual_sam_latents[sample_idx],
-            )
-            sample_sam_states = teacher_states["sam"]
-            sample_depth_states = teacher_states["depth"]
-
-            if int(sample_sam_states.size(0)) != len(sam_spans[sample_idx]):
-                raise ValueError(
-                    f"SAM inline teacher states must match active SAM span count for sample {sample_idx}, got "
-                    f"{int(sample_sam_states.size(0))} states and {len(sam_spans[sample_idx])} spans."
-                )
-            if int(sample_depth_states.size(0)) != len(depth_spans[sample_idx]):
-                raise ValueError(
-                    f"Depth inline teacher states must match active depth span count for sample {sample_idx}, got "
-                    f"{int(sample_depth_states.size(0))} states and {len(depth_spans[sample_idx])} spans."
-                )
-
-            for span_idx, pad_positions in enumerate(sam_spans[sample_idx]):
-                teacher_state = sample_sam_states[span_idx].unsqueeze(0).expand(int(pad_positions.numel()), -1)
-                original_state = replaced_embeds[sample_idx].index_select(0, pad_positions)
-                mixed_state = (1.0 - mix_alpha) * original_state + mix_alpha * teacher_state.to(
-                    device=original_state.device,
-                    dtype=original_state.dtype,
-                )
-                replaced_embeds[sample_idx, pad_positions, :] = mixed_state
-
-            for span_idx, pad_positions in enumerate(depth_spans[sample_idx]):
-                teacher_state = sample_depth_states[span_idx].unsqueeze(0).expand(int(pad_positions.numel()), -1)
-                original_state = replaced_embeds[sample_idx].index_select(0, pad_positions)
-                mixed_state = (1.0 - mix_alpha) * original_state + mix_alpha * teacher_state.to(
-                    device=original_state.device,
-                    dtype=original_state.dtype,
-                )
-                replaced_embeds[sample_idx, pad_positions, :] = mixed_state
-
-        return replaced_embeds
-
-    def _get_active_inline_anchor_pad_spans(
-        self,
-        *,
-        input_ids: Optional[torch.Tensor],
-        labels: Optional[torch.Tensor],
-    ) -> Optional[dict[str, list[list[torch.Tensor]]]]:
-        if input_ids is None:
-            return None
-
-        anchor_model = self._unwrap_anchor_supervisor()
-        if anchor_model is None:
-            return None
-
-        token_ids = self._get_anchor_special_token_ids()
-        sam_branch = getattr(anchor_model, "sam_branch", None)
-        depth_branch = getattr(anchor_model, "depth_branch", None)
-        sam_spans = self._find_active_anchor_pad_spans(
-            input_ids,
-            start_id=token_ids.get("sam_start"),
-            end_id=token_ids.get("sam_end"),
-            pad_id=token_ids.get("sam_pad"),
-            labels=labels,
-            use_response_only=bool(getattr(sam_branch, "use_response_only", True)),
-        )
-        depth_spans = self._find_active_anchor_pad_spans(
-            input_ids,
-            start_id=token_ids.get("depth_start"),
-            end_id=token_ids.get("depth_end"),
-            pad_id=token_ids.get("depth_pad"),
-            labels=labels,
-            use_response_only=bool(getattr(depth_branch, "use_response_only", True)),
-        )
-        return {
-            "sam": sam_spans,
-            "depth": depth_spans,
-        }
-
     def _resolve_pointer_token_id(self) -> Optional[int]:
         cached = getattr(self, "_pointer_token_id_cache", "unset")
         if cached != "unset":
@@ -1059,427 +708,6 @@ class CoMTTrainer(Seq2SeqTrainer):
                 tid = int(resolved)
         self._pointer_token_id_cache = tid
         return tid
-
-    def _build_point_carrier_pairs(self, input_ids, pass1_finals, labels, pointer_targets, base_T):
-        """v49p point re-injection. For each <point> group, write the REFERENCED SAM anchor's
-        pooled pass-1 hidden into that group's <point_pad> carrier positions. The reference is
-        the same (opener_k -> span ordinal) mapping the pointer head is supervised on
-        (v49_pointer_tag_idx). Returns (flat_index_tensors, feat_tensors) to append to the v34
-        index_put — an INLINE grounded carrier at the co-reference site, filled only in the
-        image-blind forward. Returns ([], []) when disabled or nothing applies."""
-        if input_ids is None or pass1_finals is None or not pointer_targets:
-            return [], []
-        point_id = self._resolve_special_token_id(str(getattr(self.finetuning_args, "pointer_token", "<point>")))
-        ppad_id = self._resolve_special_token_id(str(getattr(self.finetuning_args, "point_pad_token", "<point_pad>")))
-        if point_id is None or ppad_id is None:
-            return [], []
-        token_ids = self._get_anchor_special_token_ids()
-        sam_spans = self._find_active_anchor_pad_spans(
-            input_ids,
-            start_id=token_ids.get("sam_start"),
-            end_id=token_ids.get("sam_end"),
-            pad_id=token_ids.get("sam_pad"),
-            labels=labels,
-            use_response_only=True,
-        )
-        pool = str(getattr(self.finetuning_args, "point_reinjection_pool", "mean"))
-        detach = bool(getattr(self.finetuning_args, "v34_detach_consume", False))
-        idx_out, val_out = [], []
-        B, T = int(input_ids.size(0)), int(input_ids.size(1))
-        for b in range(B):
-            targets = pointer_targets[b] if b < len(pointer_targets) else None
-            if not targets:
-                continue
-            spans = sam_spans[b] if b < len(sam_spans) else []
-            if not spans:
-                continue
-            ids_row = input_ids[b]
-            h_row = pass1_finals[b]
-            openers = torch.nonzero(ids_row == point_id, as_tuple=False).flatten()
-            if labels is not None:
-                # openers KEEP CE (real reasoning tokens), so labels!=IGNORE selects RESPONSE
-                # openers only — matching the text-order alignment of v49_pointer_tag_idx.
-                valid = labels[b].ne(IGNORE_INDEX)
-                openers = openers[valid[openers]]
-            n = min(int(openers.numel()), len(targets))
-            for k in range(n):
-                t = int(targets[k])
-                if t < 0 or t >= len(spans):
-                    continue  # grounding-mismatch: pointer target has no emitted span -> skip
-                op = int(openers[k].item())
-                carriers = []
-                j = op + 1
-                while j < T and int(ids_row[j].item()) == ppad_id:
-                    carriers.append(j)
-                    j += 1
-                if not carriers:
-                    continue  # old (unexpanded) format: opener with no <point_pad> carriers
-                src_pos = spans[t].to(device=h_row.device)
-                feat = h_row.index_select(0, src_pos)
-                feat = feat[-1] if pool == "last" else feat.mean(dim=0)
-                if detach:
-                    feat = feat.detach()
-                car_t = torch.tensor(carriers, device=input_ids.device, dtype=torch.long)
-                idx_out.append(car_t + b * base_T)
-                val_out.append(feat.unsqueeze(0).expand(len(carriers), -1))
-        return idx_out, val_out
-
-    def _compute_pointer_reference_loss(
-        self,
-        input_ids: Optional[torch.Tensor],
-        hidden_states: Optional[torch.Tensor],
-        labels: Optional[torch.Tensor],
-        pointer_targets,
-    ) -> tuple[Optional[torch.Tensor], int, int]:
-        """v49 pointer-reference CE: for each <point> token, dot-product (via the pointer head)
-        between its hidden state and each PRIOR SAM anchor span's mean pad hidden; CE against
-        the data-annotated target span ordinal. Returns (loss|None, n_pointers, n_correct)."""
-        if input_ids is None or hidden_states is None or not pointer_targets:
-            return None, 0, 0
-        anchor_model = self._unwrap_anchor_supervisor()
-        head = getattr(anchor_model, "pointer_head", None) if anchor_model is not None else None
-        point_id = self._resolve_pointer_token_id()
-        if head is None or point_id is None:
-            return None, 0, 0
-        token_ids = self._get_anchor_special_token_ids()
-        span_lists = self._find_active_anchor_pad_spans(
-            input_ids,
-            start_id=token_ids.get("sam_start"),
-            end_id=token_ids.get("sam_end"),
-            pad_id=token_ids.get("sam_pad"),
-            labels=labels,
-            use_response_only=True,
-        )
-        # Gather every pointer query and every anchor key across the batch, then make EXACTLY
-        # ONE head call — multiple separate forwards through DDP-hooked params trip
-        # "Expected to mark a variable ready only once" under find_unused_parameters.
-        q_hs: list[torch.Tensor] = []
-        k_hs: list[torch.Tensor] = []
-        entries: list[tuple[int, int, int, int, list[int]]] = []  # (key_off, n_spans, tgt, ppos, span_firsts)
-        total_keys = 0
-        for row in range(int(input_ids.size(0))):
-            targets = pointer_targets[row] if row < len(pointer_targets) else None
-            if not targets:
-                continue
-            spans = span_lists[row] if row < len(span_lists) else []
-            if not spans:
-                continue
-            ids_row = input_ids[row]
-            h_row = hidden_states[row]
-            ppos = torch.nonzero(ids_row == point_id, as_tuple=False).flatten()
-            if labels is not None:
-                valid = labels[row].ne(IGNORE_INDEX)
-                ppos = ppos[valid[ppos]]
-            n = min(int(ppos.numel()), len(targets))
-            if n == 0:
-                continue
-            span_first = [int(s.min().item()) for s in spans]
-            row_entries = []
-            for i in range(n):
-                t = int(targets[i])
-                p = int(ppos[i].item())
-                if t < 0 or t >= len(spans) or span_first[t] >= p:
-                    continue
-                row_entries.append((t, p))
-            if not row_entries:
-                continue
-            off = total_keys
-            k_hs.extend(h_row.index_select(0, s).mean(dim=0) for s in spans)
-            total_keys += len(spans)
-            for t, p in row_entries:
-                entries.append((off, len(spans), t, p, span_first))
-                q_hs.append(h_row[p])
-        if not entries:
-            return None, 0, 0
-        logits_all = head(torch.stack(q_hs), torch.stack(k_hs))  # (n_ptr, total_keys)
-        neg_inf = float("-inf")
-        mask = logits_all.new_full(logits_all.shape, neg_inf)
-        targets_g = []
-        for i, (off, n_spans, t, p, span_first) in enumerate(entries):
-            for j in range(n_spans):
-                if span_first[j] < p:
-                    mask[i, off + j] = 0.0
-            targets_g.append(off + t)
-        logits = logits_all + mask
-        tgt = torch.tensor(targets_g, device=logits.device)
-        loss = torch.nn.functional.cross_entropy(logits, tgt)
-        n_correct = int((logits.argmax(dim=-1) == tgt).sum().item())
-        return loss, len(entries), n_correct
-
-    def _apply_inline_usage_ablation(
-        self,
-        inputs_embeds: Optional[torch.Tensor],
-        input_ids: Optional[torch.Tensor],
-        labels: Optional[torch.Tensor],
-    ) -> tuple[Optional[torch.Tensor], int]:
-        if inputs_embeds is None or input_ids is None:
-            return inputs_embeds, 0
-
-        active_spans = self._get_active_inline_anchor_pad_spans(input_ids=input_ids, labels=labels)
-        if active_spans is None:
-            return inputs_embeds, 0
-
-        mode = str(getattr(self.finetuning_args, "inline_usage_ablation_mode", "zero_sam")).strip().lower()
-        ablate_sam = mode in {"zero_sam", "zero_both"}
-        ablate_depth = mode in {"zero_depth", "zero_both"}
-
-        target_positions: list[torch.Tensor] = []
-        if ablate_sam:
-            for sample_spans in active_spans["sam"]:
-                target_positions.extend(sample_spans)
-        if ablate_depth:
-            for sample_spans in active_spans["depth"]:
-                target_positions.extend(sample_spans)
-        total_positions = sum(int(positions.numel()) for positions in target_positions)
-        if total_positions == 0:
-            return inputs_embeds, 0
-
-        ablated_embeds = inputs_embeds.clone()
-        if ablate_sam:
-            for sample_idx, sample_spans in enumerate(active_spans["sam"]):
-                for pad_positions in sample_spans:
-                    ablated_embeds[sample_idx, pad_positions, :] = 0
-        if ablate_depth:
-            for sample_idx, sample_spans in enumerate(active_spans["depth"]):
-                for pad_positions in sample_spans:
-                    ablated_embeds[sample_idx, pad_positions, :] = 0
-        return ablated_embeds, total_positions
-
-    def _select_inline_post_anchor_positions(
-        self,
-        input_ids: Optional[torch.Tensor],
-        labels: Optional[torch.Tensor] = None,
-    ) -> Optional[torch.Tensor]:
-        if input_ids is None or labels is None:
-            return None
-
-        token_ids = self._get_anchor_special_token_ids()
-        anchor_special_ids = [token_id for token_id in token_ids.values() if token_id is not None]
-        if len(anchor_special_ids) == 0:
-            return None
-
-        anchor_token_mask = torch.zeros_like(input_ids, dtype=torch.bool)
-        for token_id in anchor_special_ids:
-            anchor_token_mask |= input_ids.eq(int(token_id))
-        if not bool(anchor_token_mask.any().item()):
-            return None
-
-        valid_mask = labels.ne(IGNORE_INDEX)
-        positions = torch.arange(input_ids.size(1), device=input_ids.device, dtype=torch.long).unsqueeze(0)
-        positions = positions.expand_as(input_ids)
-        fill_value = torch.full_like(positions, input_ids.size(1))
-        first_anchor_pos = torch.where(anchor_token_mask, positions, fill_value).min(dim=1).values
-        post_anchor_mask = positions > first_anchor_pos.unsqueeze(1)
-        region_mask = valid_mask & post_anchor_mask & (~anchor_token_mask)
-        if not bool(region_mask.any().item()):
-            return None
-        return region_mask
-
-    def _select_inline_behavior_kl_positions(
-        self,
-        input_ids: Optional[torch.Tensor],
-        labels: Optional[torch.Tensor] = None,
-    ) -> Optional[torch.Tensor]:
-        region = str(getattr(self.finetuning_args, "inline_behavior_kl_region", "post_anchor_assistant")).strip().lower()
-        if region != "post_anchor_assistant":
-            raise ValueError(f"Unsupported inline behavior-KL region: {region!r}.")
-        return self._select_inline_post_anchor_positions(input_ids, labels)
-
-    @staticmethod
-    def _compute_masked_ce_loss(
-        logits: Optional[torch.Tensor],
-        labels: Optional[torch.Tensor],
-        mask: Optional[torch.Tensor],
-    ) -> Optional[torch.Tensor]:
-        if logits is None or labels is None or mask is None:
-            return None
-        if logits.ndim != 3 or labels.ndim != 2 or mask.ndim != 2:
-            return None
-        if logits.size(0) != labels.size(0) or logits.size(1) != labels.size(1) or mask.shape != labels.shape:
-            return None
-        if logits.size(1) <= 1:
-            return logits.new_zeros(())
-
-        masked_labels = labels.masked_fill(~mask, IGNORE_INDEX)
-        shift_logits = logits[:, :-1, :].contiguous()
-        shift_labels = masked_labels[:, 1:].contiguous()
-        valid_targets = shift_labels.ne(IGNORE_INDEX)
-        if not bool(valid_targets.any().item()):
-            return logits.new_zeros(())
-
-        vocab_size = int(shift_logits.size(-1))
-        out_of_range_targets = valid_targets & ((shift_labels < 0) | (shift_labels >= vocab_size))
-        if bool(out_of_range_targets.any().item()):
-            shift_labels = shift_labels.masked_fill(out_of_range_targets, IGNORE_INDEX)
-            valid_targets = shift_labels.ne(IGNORE_INDEX)
-            if not bool(valid_targets.any().item()):
-                return logits.new_zeros(())
-
-        flat_logits = shift_logits.view(-1, shift_logits.size(-1))
-        flat_labels = shift_labels.view(-1)
-        return torch.nn.functional.cross_entropy(flat_logits, flat_labels, ignore_index=IGNORE_INDEX)
-
-    @staticmethod
-    def _compute_masked_kl_loss(
-        student_logits: Optional[torch.Tensor],
-        teacher_logits: Optional[torch.Tensor],
-        mask: Optional[torch.Tensor],
-        *,
-        temperature: float = 1.0,
-    ) -> Optional[torch.Tensor]:
-        if student_logits is None or teacher_logits is None or mask is None:
-            return None
-        if student_logits.ndim != 3 or teacher_logits.ndim != 3 or mask.ndim != 2:
-            return None
-        if student_logits.shape != teacher_logits.shape:
-            return None
-        if student_logits.size(0) != mask.size(0) or student_logits.size(1) != mask.size(1):
-            return None
-        if student_logits.size(1) <= 1:
-            return student_logits.new_zeros(())
-        if temperature <= 0:
-            raise ValueError("`temperature` must be > 0.")
-
-        shift_mask = mask[:, 1:].contiguous()
-        if not bool(shift_mask.any().item()):
-            return student_logits.new_zeros(())
-
-        shift_student_logits = student_logits[:, :-1, :].contiguous()
-        shift_teacher_logits = teacher_logits[:, :-1, :].contiguous()
-        flat_mask = shift_mask.view(-1)
-        if not bool(flat_mask.any().item()):
-            return student_logits.new_zeros(())
-
-        vocab_size = int(shift_student_logits.size(-1))
-        selected_student_logits = shift_student_logits.view(-1, vocab_size)[flat_mask] / float(temperature)
-        selected_teacher_logits = shift_teacher_logits.view(-1, vocab_size)[flat_mask].detach() / float(temperature)
-        teacher_probs = torch.nn.functional.softmax(selected_teacher_logits, dim=-1)
-        student_log_probs = torch.nn.functional.log_softmax(selected_student_logits, dim=-1)
-        token_kl = torch.nn.functional.kl_div(student_log_probs, teacher_probs, reduction="none").sum(dim=-1)
-        if int(token_kl.numel()) == 0:
-            return student_logits.new_zeros(())
-        return token_kl.mean() * (float(temperature) ** 2)
-
-    @staticmethod
-    def _compute_masked_ce_loss_persample(
-        logits: Optional[torch.Tensor],
-        labels: Optional[torch.Tensor],
-        mask: Optional[torch.Tensor],
-    ) -> Optional[torch.Tensor]:
-        """Per-sequence mean CE over each row's masked answer tokens. Returns Tensor[B] with NaN
-        where a row has no valid target. Only the (small) masked positions materialize full-vocab
-        work, so this is cheap. Used detached for the per-sample teacher gate."""
-        if logits is None or labels is None or mask is None:
-            return None
-        if logits.ndim != 3 or labels.ndim != 2 or mask.ndim != 2:
-            return None
-        if logits.size(0) != labels.size(0) or logits.size(1) != labels.size(1) or mask.shape != labels.shape:
-            return None
-        B = int(logits.size(0))
-        if logits.size(1) <= 1:
-            return logits.new_full((B,), float("nan"))
-        masked_labels = labels.masked_fill(~mask, IGNORE_INDEX)
-        shift_logits = logits[:, :-1, :]
-        shift_labels = masked_labels[:, 1:]
-        valid = shift_labels.ne(IGNORE_INDEX)
-        vocab = int(shift_logits.size(-1))
-        oor = valid & ((shift_labels < 0) | (shift_labels >= vocab))
-        if bool(oor.any().item()):
-            shift_labels = shift_labels.masked_fill(oor, IGNORE_INDEX)
-            valid = shift_labels.ne(IGNORE_INDEX)
-        per = logits.new_full((B,), float("nan"))
-        if not bool(valid.any().item()):
-            return per
-        rows = valid.nonzero(as_tuple=False)[:, 0]
-        sel_logits = shift_logits[valid].float()                       # [M, vocab]
-        sel_labels = shift_labels[valid].clamp_min(0)                  # [M]
-        lse = torch.logsumexp(sel_logits, dim=-1)
-        tgt = sel_logits.gather(-1, sel_labels.unsqueeze(-1)).squeeze(-1)
-        tok_ce = (lse - tgt)                                          # [M]
-        cnt = logits.new_zeros(B).index_add(0, rows, torch.ones_like(tok_ce, dtype=logits.dtype))
-        ssum = logits.new_zeros(B).index_add(0, rows, tok_ce.to(logits.dtype))
-        got = cnt > 0
-        per = torch.where(got, ssum / cnt.clamp_min(1), per)
-        return per
-
-    @staticmethod
-    def _compute_masked_kl_loss_persample(
-        student_logits: Optional[torch.Tensor],
-        teacher_logits: Optional[torch.Tensor],
-        mask: Optional[torch.Tensor],
-        *,
-        temperature: float = 1.0,
-    ) -> Optional[torch.Tensor]:
-        """Per-sequence mean token-KL(teacher||student) over each row's masked positions (teacher
-        detached). Returns Tensor[B] (NaN where a row has no masked position). Grad flows to student."""
-        if student_logits is None or teacher_logits is None or mask is None:
-            return None
-        if student_logits.ndim != 3 or teacher_logits.ndim != 3 or mask.ndim != 2:
-            return None
-        if student_logits.shape != teacher_logits.shape:
-            return None
-        if student_logits.size(0) != mask.size(0) or student_logits.size(1) != mask.size(1):
-            return None
-        if temperature <= 0:
-            raise ValueError("`temperature` must be > 0.")
-        B = int(student_logits.size(0))
-        if student_logits.size(1) <= 1:
-            return student_logits.new_full((B,), float("nan"))
-        shift_mask = mask[:, 1:].contiguous()
-        per = student_logits.new_full((B,), float("nan"))
-        if not bool(shift_mask.any().item()):
-            return per
-        rows = shift_mask.nonzero(as_tuple=False)[:, 0]
-        ss = (student_logits[:, :-1, :])[shift_mask].float() / float(temperature)       # [M, vocab]
-        st = (teacher_logits[:, :-1, :])[shift_mask].detach().float() / float(temperature)
-        teacher_probs = torch.nn.functional.softmax(st, dim=-1)
-        student_log_probs = torch.nn.functional.log_softmax(ss, dim=-1)
-        tok_kl = torch.nn.functional.kl_div(student_log_probs, teacher_probs, reduction="none").sum(dim=-1)
-        tok_kl = tok_kl * (float(temperature) ** 2)                                     # [M]
-        cnt = student_logits.new_zeros(B).index_add(0, rows, torch.ones_like(tok_kl))
-        ssum = student_logits.new_zeros(B).index_add(0, rows, tok_kl)
-        got = cnt > 0
-        per = torch.where(got, ssum / cnt.clamp_min(1), per)
-        return per
-
-    def _probe_dump_ce(self, path, stu_ce_ps, tea_ce_ps, kl_ps, margin):
-        """Append per-sample {tag, stu_ce, tea_ce, kl} rows for the CE-probe (env COMT_CE_PROBE)."""
-        try:
-            import json as _json
-            tag = os.environ.get("COMT_CE_PROBE_TAG", "na")
-            s = stu_ce_ps.detach().float().cpu().tolist()
-            t = tea_ce_ps.detach().float().cpu().tolist()
-            k = kl_ps.detach().float().cpu().tolist() if kl_ps is not None else [None] * len(s)
-            with open(path, "a") as f:
-                for si, ti, ki in zip(s, t, k):
-                    f.write(_json.dumps({"tag": tag, "stu_ce": si, "tea_ce": ti, "kl": ki, "margin": margin}) + "\n")
-        except Exception:
-            pass
-
-    def _compute_inline_teacher_gate(
-        self,
-        student_metric: Optional[torch.Tensor],
-        teacher_metric: Optional[torch.Tensor],
-    ) -> tuple[torch.Tensor, bool]:
-        reference = student_metric if isinstance(student_metric, torch.Tensor) else teacher_metric
-        if not isinstance(reference, torch.Tensor):
-            reference = torch.tensor(0.0, dtype=torch.float32)
-
-        gate_metric = str(getattr(self.finetuning_args, "inline_teacher_gate_metric", "masked_ce")).strip().lower()
-        gate_level = str(getattr(self.finetuning_args, "inline_teacher_gate_level", "batch")).strip().lower()
-        gate_margin = float(getattr(self.finetuning_args, "inline_teacher_gate_margin", 0.0))
-        if gate_metric != "masked_ce":
-            raise ValueError(f"Unsupported inline teacher gate metric: {gate_metric!r}.")
-        if gate_level != "batch":
-            raise ValueError(f"Unsupported inline teacher gate level: {gate_level!r}.")
-
-        if student_metric is None or teacher_metric is None:
-            return reference.new_zeros(()), False
-        if not torch.isfinite(student_metric).item() or not torch.isfinite(teacher_metric).item():
-            return reference.new_zeros(()), False
-
-        passed = bool((teacher_metric < (student_metric - gate_margin)).item())
-        return reference.new_tensor(1.0 if passed else 0.0), passed
 
     @staticmethod
     def _summarize_tensor_for_log(name: str, value: Any) -> str:
@@ -1635,7 +863,7 @@ class CoMTTrainer(Seq2SeqTrainer):
             return
 
         seen_backbones = set()
-        for branch_name in ("sam_branch", "depth_branch"):
+        for branch_name in ("sam_branch",):
             branch = getattr(self.anchor_supervisor, branch_name, None)
             backbones = getattr(branch, "backbones", None)
             if backbones is None:
@@ -1646,20 +874,6 @@ class CoMTTrainer(Seq2SeqTrainer):
             set_device = getattr(backbones, "set_device", None)
             if callable(set_device):
                 set_device(device)
-
-    def _build_new_token_ids(self):
-        """
-        返回 shape [K] 的 LongTensor，内容是新增 tokens 的 ids。
-        """
-        tok = self.processing_class  # tokenizer
-        ids = []
-        for t in self.model_args.add_tokens:
-            tid = tok.convert_tokens_to_ids(t)
-            if tid is None or tid == tok.unk_token_id:
-                raise ValueError(f"Token {t} not in tokenizer vocab (id={tid}).")
-            ids.append(tid)
-        # 先放 CPU，真正用的时候再搬到 device
-        return torch.tensor(ids, dtype=torch.long)
 
     def _resolve_special_token_id(self, token: str) -> Optional[int]:
         tokenizer = getattr(self, "processing_class", None)
@@ -1711,144 +925,6 @@ class CoMTTrainer(Seq2SeqTrainer):
                                          + [self._resolve_special_token_id(f"<|gdino_pad_{k}|>") for k in range(1, 65)] if i is not None)
         self._anchor_special_token_ids = cached_ids
         return cached_ids
-
-    def _iterative_carrier_stage_groups(self, seq_ids):
-        """v65: per-sample list of (pad_positions, carrier_positions) stage groups, ordered by the
-        carrier RUN in sequence order. A stage = one contiguous run of <|visual_token|> carriers plus
-        the pads it consumes under the SAME 1:1-by-sequence-order mapping the v34 block uses. Returns
-        (groups_per_sample, max_stages_local). Only the grounding-channel pads active under the current
-        config participate (matches inference pb_run.generate_reinject, which reinjects <|visual_token|>
-        carriers only)."""
-        anchor_ids = self._get_anchor_special_token_ids()
-        carrier_id = self._resolve_special_token_id(VISUAL_TOKEN)
-        all_channels = bool(getattr(self.finetuning_args, "carrier_reinject_all_channels", False))
-        pad_ids = [anchor_ids.get("sam_pad"), anchor_ids.get("depth_pad"), anchor_ids.get("dino_pad")]
-        if all_channels:
-            pad_ids += [anchor_ids.get("gdino_pad"), anchor_ids.get("gdepth_pad")]
-        pad_ids = [i for i in pad_ids if i is not None]
-        groups_per_sample = []
-        max_stages = 0
-        if carrier_id is None or not pad_ids:
-            return [[] for _ in range(int(seq_ids.size(0)))], 0
-        for b in range(int(seq_ids.size(0))):
-            row = seq_ids[b]
-            pad_mask = torch.zeros_like(row, dtype=torch.bool)
-            for pid in pad_ids:
-                pad_mask |= row == pid
-            pad_pos = pad_mask.nonzero(as_tuple=False).flatten()
-            car_pos = (row == carrier_id).nonzero(as_tuple=False).flatten()
-            n = int(min(pad_pos.numel(), car_pos.numel()))
-            if n == 0:
-                groups_per_sample.append([])
-                continue
-            pad_pos = pad_pos[:n]
-            car_pos = car_pos[:n]
-            # Split the 1:1 pairs into stages at each carrier-run boundary (carrier positions
-            # that are not consecutive start a new grounding span's carrier group).
-            car_list = car_pos.tolist()
-            boundaries = [0]
-            for i in range(1, n):
-                if car_list[i] != car_list[i - 1] + 1:
-                    boundaries.append(i)
-            boundaries.append(n)
-            groups = []
-            for g in range(len(boundaries) - 1):
-                s, e = boundaries[g], boundaries[g + 1]
-                groups.append((pad_pos[s:e], car_pos[s:e]))
-            groups_per_sample.append(groups)
-            max_stages = max(max_stages, len(groups))
-        return groups_per_sample, max_stages
-
-    def _iterative_reinject_extract(
-        self, model, model_inputs, raw_model, model_type,
-        removed_position_ids, removed_rope_deltas, output_hidden_states,
-    ):
-        """v65: rebuild the v54b extractor pass to MATCH inference (pb_run.generate_reinject),
-        fixing the Forward-1 train/inference misalignment where every pad hidden was extracted with
-        the <|visual_token|> carriers still blank. Because a carrier always follows its own pad, filling
-        a carrier never changes that pad's hidden — the fully-filled context is a fixed point, so we can
-        (1) bootstrap it with S causal no_grad image-visible forwards (fill carrier group t, then extract
-        group t+1 with groups 1..t already filled), then (2) run ONE grad image-visible forward over the
-        fully-filled context. That grad forward yields causally-correct, grad-connected pad hiddens AND
-        doubles as the v54b TEACHER (Forward-1 ≡ Forward-2 merge). Returns (outputs, ctx_inputs)."""
-        seq_ids = model_inputs["input_ids"]
-        B, T = int(seq_ids.size(0)), int(seq_ids.size(1))
-        base_embeds = raw_model.get_input_embeddings()(seq_ids)
-        ctx = base_embeds.detach().clone()
-
-        groups_per_sample, s_local = self._iterative_carrier_stage_groups(seq_ids)
-        cap = int(getattr(self.finetuning_args, "iterative_reinject_max_stages", 8))
-        # DDP lockstep: every rank must run the SAME number of bootstrap forwards.
-        s_tensor = torch.tensor([int(s_local)], device=ctx.device, dtype=torch.long)
-        if torch.distributed.is_available() and torch.distributed.is_initialized():
-            torch.distributed.all_reduce(s_tensor, op=torch.distributed.ReduceOp.MAX)
-        s_global = int(s_tensor.item())
-        n_stages = min(s_global, cap)
-        # Smoke/observability: prove the multi-span iterative path actually fires (n_stages>1),
-        # not just the single-span degenerate case. Logs the first call, the first >1 batch, and
-        # every new high-water mark of n_stages (so the cap's real headroom is visible in the log).
-        _seen_multi = getattr(self, "_iter_seen_multistage", False)
-        _new_max = n_stages > int(getattr(self, "_iter_max_stages_seen", 0))
-        self._iter_max_stages_seen = max(int(getattr(self, "_iter_max_stages_seen", 0)), int(n_stages))
-        if self.is_world_process_zero() and (not getattr(self, "_iter_stage_logged", False) or (n_stages > 1 and not _seen_multi) or _new_max):
-            logger.info_rank0(
-                f"[v65 iterative-reinject] step={int(getattr(getattr(self,'state',None),'global_step',0))} "
-                f"batch stages: local={int(s_local)} global(all-reduce max)={s_global} run={n_stages} (cap={cap})"
-            )
-            self._iter_stage_logged = True
-            if n_stages > 1:
-                self._iter_seen_multistage = True
-        if s_global > cap and not getattr(self, "_iter_cap_warned", False) and self.is_world_process_zero():
-            logger.info_rank0(
-                f"[v65 iterative-reinject] batch max spans {s_global} > cap {cap}: overflow carriers "
-                f"filled from the last bootstrap context (bounded approximation)."
-            )
-            self._iter_cap_warned = True
-
-        def _visible_embed_inputs(embeds):
-            inp = dict(model_inputs)
-            inp.pop("input_ids", None)
-            inp["inputs_embeds"] = embeds
-            if removed_position_ids is not None:
-                inp["position_ids"] = self._make_tensor_contiguous(removed_position_ids, force_clone=True)
-            if removed_rope_deltas is not None:
-                inp["rope_deltas"] = self._make_tensor_contiguous(removed_rope_deltas, force_clone=True)
-            if model_type in {"qwen3_vl", "qwen3_vl_moe", "qwen2_5_vl"}:
-                if inp.get("position_ids") is None:
-                    raise ValueError("v65 iterative-reinject with Qwen3-VL requires `position_ids`.")
-                inp = self._normalize_qwen_vl_inputs(inp)
-            return inp
-
-        def _fill_stage(h, stage_idx, is_last):
-            for b in range(B):
-                groups = groups_per_sample[b]
-                if stage_idx < len(groups):
-                    pad_p, car_p = groups[stage_idx]
-                    ctx[b, car_p] = h[b, pad_p].to(ctx.dtype)
-                if is_last and len(groups) > stage_idx + 1:
-                    # capped overflow: fill every remaining group from this last context.
-                    for gp, gc in groups[stage_idx + 1:]:
-                        ctx[b, gc] = h[b, gp].to(ctx.dtype)
-
-        # (1) Bootstrap the fully-filled carrier context — no_grad, image-visible, causal order.
-        # Use raw_model (unwrapped) so these throwaway passes never touch the DDP reducer/buckets.
-        was_training = raw_model.training
-        raw_model.eval()
-        try:
-            with torch.no_grad():
-                for t in range(n_stages):
-                    boot_out = raw_model(**_visible_embed_inputs(ctx), output_hidden_states=True)
-                    _fill_stage(boot_out.hidden_states[-1], t, is_last=(t == n_stages - 1))
-                    del boot_out
-        finally:
-            if was_training:
-                raw_model.train()
-
-        # (2) One grad image-visible forward over the fixed-point context = extractor + v54b teacher.
-        # This one goes through the DDP-wrapped `model` so its gradients are synchronized.
-        ctx_inputs = _visible_embed_inputs(ctx)
-        outputs = model(**ctx_inputs, output_hidden_states=output_hidden_states)
-        return outputs, ctx_inputs
 
     def _bottleneck_token_ids(self):
         cached = getattr(self, "_bneck_ids", None)
@@ -2044,24 +1120,11 @@ class CoMTTrainer(Seq2SeqTrainer):
                     pad_id=token_ids["dino_pad"],
                 )
 
-        # BUGFIX: the <|visual_token|> carriers are appended AFTER <*_end>, i.e. OUTSIDE the
-        # [start..end] span masked above, so they kept CE loss — the model wrongly learned to
-        # EMIT them autoregressively (they appear in plain greedy output). They are injected
-        # feature-carriers, NOT text to predict; mask them from CE entirely so the only signal
-        # on those positions is the answer attending to their injected features.
+        # <|visual_token|> carriers (an older data format; not in the released token set) sit
+        # outside the [start..end] spans masked above. They are never text to predict.
         vt_id = self._resolve_special_token_id(VISUAL_TOKEN)
         if vt_id is not None:
             masked_labels[input_ids == vt_id] = IGNORE_INDEX
-
-        # <point_pad> carriers are injected feature-holders, NOT text to predict — mask
-        # them from CE like <|visual_token|>. The <point> opener KEEPS CE (real reasoning token
-        # the model must emit autoregressively; also the pointer-head query position).
-        if bool(getattr(self.finetuning_args, "enable_point_reinjection", False)):
-            ppad_id = self._resolve_special_token_id(
-                str(getattr(self.finetuning_args, "point_pad_token", "<point_pad>"))
-            )
-            if ppad_id is not None:
-                masked_labels[input_ids == ppad_id] = IGNORE_INDEX
 
         # <point_end> closes the <point> feature carrier. It is force-injected after <point>
         # at inference, so we mask its label from CE (like the pads): this DROPS the next-token CE
@@ -2085,129 +1148,6 @@ class CoMTTrainer(Seq2SeqTrainer):
                 self._pend_mask_logged = True
 
         return masked_labels
-
-    def _get_placeholder_text_patterns(self) -> list:
-        """Token-id patterns for literal dataset placeholder STRINGS ('<segmentation>', '<depth>').
-
-        These are plain BPE text (NOT special tokens); in pure runs they otherwise become junk CE
-        targets. Encode bare + space-prefixed variants (BPE differs by left context)."""
-        cached = getattr(self, "_placeholder_text_patterns", None)
-        if cached is not None:
-            return cached
-        tokenizer = getattr(self, "processing_class", None)
-        encode = getattr(tokenizer, "encode", None)
-        patterns = []
-        if callable(encode):
-            seen = set()
-            for phrase in ("<segmentation>", "<depth>"):
-                for variant in (phrase, " " + phrase, "\n" + phrase):
-                    try:
-                        ids = tuple(encode(variant, add_special_tokens=False))
-                    except Exception:
-                        continue
-                    if ids and ids not in seen:
-                        seen.add(ids)
-                        patterns.append(torch.tensor(ids, dtype=torch.long))
-        self._placeholder_text_patterns = patterns
-        if patterns:
-            logger.info_rank0(
-                f"CoMT: masking CE on placeholder text; {len(patterns)} token patterns "
-                f"(lens: {[p.numel() for p in patterns]})."
-            )
-        return patterns
-
-    def _maybe_mask_placeholder_text_ce(
-        self, input_ids: Optional[torch.Tensor], labels: Optional[torch.Tensor]
-    ) -> Optional[torch.Tensor]:
-        """Set labels=IGNORE_INDEX on occurrences of placeholder text patterns (runtime, per batch)."""
-        if labels is None or input_ids is None:
-            return labels
-        if not bool(getattr(self.finetuning_args, "mask_placeholder_text_ce", False)):
-            return labels
-        patterns = self._get_placeholder_text_patterns()
-        if not patterns:
-            return labels
-        masked = labels.clone()
-        seq_len = input_ids.size(1)
-        n_masked = 0
-        for pat in patterns:
-            pat = pat.to(input_ids.device)
-            L = pat.numel()
-            if L == 0 or L > seq_len:
-                continue
-            windows = input_ids.unfold(1, L, 1)  # [B, seq_len-L+1, L]
-            hits = (windows == pat).all(dim=2)  # [B, seq_len-L+1]
-            if not hits.any():
-                continue
-            for b_idx, s_idx in zip(*hits.nonzero(as_tuple=True)):
-                masked[b_idx, s_idx : s_idx + L] = IGNORE_INDEX
-                n_masked += L
-        if n_masked and not getattr(self, "_placeholder_mask_logged", False):
-            self._placeholder_mask_logged = True
-            logger.info_rank0(f"CoMT: placeholder-text CE mask ACTIVE (first batch masked {n_masked} tokens).")
-        return masked
-
-    @staticmethod
-    def _mask_grad_rows_(W: torch.Tensor, keep_ids: torch.Tensor):
-        """
-        原地把 W.grad 除 keep_ids 行之外全部清零。
-        W: embedding / lm_head weight
-        keep_ids: [K] long tensor on same device
-        """
-        if W is None or W.grad is None:
-            return
-        grad = W.grad
-        # grad: [vocab, dim]
-        mask = torch.zeros(grad.size(0), device=grad.device, dtype=torch.bool)
-        mask[keep_ids] = True
-        grad.mul_(mask.unsqueeze(1))
-
-    def _apply_new_token_grad_mask_(self, model: torch.nn.Module):
-        """
-        只更新新增 token 对应的 embedding/lm_head 行，并对这些行的梯度做放大（等效更高 lr）。
-        兼容 DDP / Deepspeed：先 unwrap 得到底层模型。
-        """
-        if not self._only_update_new_token_rows:
-            return
-        if self._new_token_ids is None:
-            return
-
-        # ===== 关键：unwrap DDP / DeepSpeed =====
-        raw_model = model
-        if hasattr(raw_model, "module"):  # DDP
-            raw_model = raw_model.module
-        # accelerate 提供的 unwrap（更通用），如果可用优先
-        if hasattr(self, "accelerator") and self.accelerator is not None:
-            try:
-                raw_model = self.accelerator.unwrap_model(model)
-            except Exception:
-                pass
-
-        device = next(raw_model.parameters()).device
-        keep_ids = self._new_token_ids.to(device)
-
-        grad_scale = float(getattr(self.finetuning_args, "new_token_grad_scale", 1.0))
-
-        def _mask_and_scale_(W: torch.Tensor):
-            if W is None or W.grad is None:
-                return
-            g = W.grad
-            mask = torch.zeros(g.size(0), device=g.device, dtype=torch.bool)
-            mask[keep_ids] = True
-            g.mul_(mask.unsqueeze(1))
-            if grad_scale != 1.0:
-                g[keep_ids] *= grad_scale
-
-        # input embeddings
-        in_emb = raw_model.get_input_embeddings()
-        if in_emb is not None and hasattr(in_emb, "weight"):
-            _mask_and_scale_(in_emb.weight)
-
-        # output embeddings (lm_head)
-        out_emb = raw_model.get_output_embeddings()
-        if out_emb is not None and hasattr(out_emb, "weight"):
-            _mask_and_scale_(out_emb.weight)
-
 
     @override
     def training_step(self, model: torch.nn.Module, inputs: dict, *args, **kwargs) -> torch.Tensor:
@@ -2235,12 +1175,10 @@ class CoMTTrainer(Seq2SeqTrainer):
             loss = loss / self.args.gradient_accumulation_steps
 
         self.accelerator.backward(loss)
-        self._apply_new_token_grad_mask_(model)
 
         # HuggingFace clips model.parameters() externally, but anchor_supervisor lives in a
-        # separate param_group and is never included in that clip. With non-residual VQ the
-        # depth pre_proj/codebook grads can explode to 50k+, corrupting shared LLM layers and
-        # preventing SAM from learning. Clip here after every backward to keep them bounded.
+        # separate param_group and is never included in that clip. Clip here after every
+        # backward to keep the head gradients bounded.
         if self.anchor_supervisor is not None:
             max_norm = float(getattr(self.args, "max_grad_norm", 0.0) or 0.0)
             if max_norm > 0.0:
@@ -2283,42 +1221,12 @@ class CoMTTrainer(Seq2SeqTrainer):
 
     @override
     def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
-        run_inline_teacher_rerun = self._inline_teacher_rerun_requested()
-        run_inline_usage_ablation = self._should_run_inline_usage_ablation()
-        run_visual_reinjection = bool(
-            self._visual_token_block_requested()
-            and self.anchor_supervisor is not None
-            and self.finetuning_args.enable_anchor_tokens
-        )
-        run_sam_backproj = bool(
-            self.anchor_supervisor is not None
-            and getattr(self.finetuning_args, "enable_sam_backproj", False)
-            and getattr(self.finetuning_args, "enable_anchor_tokens", False)
-        )
-        run_depth_backproj = bool(
-            self.anchor_supervisor is not None
-            and getattr(self.finetuning_args, "enable_depth_backproj", False)
-            and getattr(self.finetuning_args, "enable_anchor_tokens", False)
-        )
-        run_any_backproj = run_sam_backproj or run_depth_backproj
-        run_v34_direct_inject = bool(
-            getattr(self.finetuning_args, "v34_direct_hidden_inject", False)
-            and getattr(self.finetuning_args, "enable_anchor_tokens", False)
-        )
         run_anchor_supervision = bool(
             self.anchor_supervisor is not None
             and self.finetuning_args.enable_anchor_tokens
             and (
                 float(getattr(self.finetuning_args, "anchor_loss_weight", 0.0)) > 0.0
                 or float(getattr(self.finetuning_args, "anchor_sam_weight", 1.0)) > 0.0
-                or float(getattr(self.finetuning_args, "anchor_depth_weight", 1.0)) > 0.0
-                or float(getattr(self.finetuning_args, "sam_quantizer_loss_weight", 0.0)) > 0.0
-                or float(getattr(self.finetuning_args, "sam_prompt_distill_loss_weight", 0.0)) > 0.0
-                or float(getattr(self.finetuning_args, "depth_quantizer_loss_weight", 0.0)) > 0.0
-                or run_inline_teacher_rerun
-                or run_inline_usage_ablation
-                or run_visual_reinjection
-                or run_any_backproj
             )
         )
 
@@ -2327,9 +1235,6 @@ class CoMTTrainer(Seq2SeqTrainer):
         removed_rope_deltas = None
         if "labels" in model_inputs:
             model_inputs["labels"] = self._maybe_mask_anchor_ce_labels(
-                model_inputs.get("input_ids"), model_inputs.get("labels")
-            )
-            model_inputs["labels"] = self._maybe_mask_placeholder_text_ce(
                 model_inputs.get("input_ids"), model_inputs.get("labels")
             )
 
@@ -2369,39 +1274,11 @@ class CoMTTrainer(Seq2SeqTrainer):
                     _bid = self._bottleneck_token_ids()
                     logger.info_rank0(f"[bottleneck] HARD mask ON: image={_bid['image']} gist={_bid['gist']} glimpse={_bid['glimpse']}")
                     self._bneck_logged = True
-
-        # v65 iterative-reinject: replace the plain all-raw-carrier extractor forward with a bootstrapped
-        # fully-filled-carrier context that mirrors inference (see _iterative_reinject_extract). The grad
-        # forward it returns doubles as the v54b teacher (Forward-1 ≡ Forward-2 merge).
-        _iter_active = bool(
-            getattr(self.finetuning_args, "enable_iterative_reinject", False)
-            and getattr(self.finetuning_args, "v54b_three_forward", False)
-            and run_v34_direct_inject
-        )
-        _iter_ctx_inputs = None
-        _out_hidden = (
-            run_anchor_supervision
-            or run_inline_teacher_rerun
-            or run_visual_reinjection
-            or run_v34_direct_inject
-        )
         try:
-            if _iter_active:
-                outputs, _iter_ctx_inputs = self._iterative_reinject_extract(
-                    model, model_inputs, raw_model, model_type,
-                    removed_position_ids, removed_rope_deltas, output_hidden_states=True,
-                )
-                if not getattr(self, "_iter_reinject_logged", False) and self.is_world_process_zero():
-                    logger.info_rank0(
-                        "[v65 iterative-reinject] ACTIVE: bootstrapped fully-filled carrier context + "
-                        "merged extractor/teacher forward (Forward-1 ≡ Forward-2)."
-                    )
-                    self._iter_reinject_logged = True
-            else:
-                outputs = model(
-                    **model_inputs,
-                    output_hidden_states=_out_hidden,
-                )
+            outputs = model(
+                **model_inputs,
+                output_hidden_states=run_anchor_supervision,
+            )
         except Exception as error:
             self._log_model_forward_failure(
                 raw_model,
@@ -2413,71 +1290,6 @@ class CoMTTrainer(Seq2SeqTrainer):
                 },
             )
             raise
-
-        # ===== EXP 1: gdino positional-plumbing probe (one-shot, env COMT_V80_POSPROBE) =====
-        if os.environ.get("COMT_V80_POSPROBE") and not getattr(self, "_v80_posprobe_done", False):
-            try:
-                import torch as _t
-                self._v80_posprobe_done = True
-                tok = getattr(self, "processing_class", None)
-                tok = getattr(tok, "tokenizer", tok)
-                def _tid(s):
-                    try: return int(tok.convert_tokens_to_ids(s))
-                    except Exception: return None
-                gs, ge = _tid("<|gdino_start|>"), _tid("<|gdino_end|>")
-                ids = model_inputs["input_ids"][0]
-                seq = ids.tolist()
-                si = seq.index(gs) if gs in seq else -1
-                ei = next((k for k in range(si + 1, len(seq)) if seq[k] == ge), -1) if si >= 0 else -1
-                print(f"[posprobe] gdino_start_id={gs} gdino_end_id={ge} span=({si},{ei})", flush=True)
-                if si >= 0 and ei > si:
-                    pos4 = list(range(si + 1, si + 5))
-                    print(f"[posprobe] gdino 4 carrier seq-indices={pos4}", flush=True)
-                    print(f"[posprobe] token_ids at carriers={[seq[p] for p in pos4]} "
-                          f"(start={seq[si]}, end={seq[ei]})", flush=True)
-                    # position_ids via the model's OWN rope index (what RoPE actually consumes).
-                    # Walk the wrapped module tree (PEFT/base) to find get_rope_index.
-                    gri = None
-                    _cur = raw_model
-                    for _ in range(6):
-                        if hasattr(_cur, "get_rope_index"):
-                            gri = _cur.get_rope_index; break
-                        _cur = getattr(_cur, "model", None) or getattr(_cur, "base_model", None)
-                        if _cur is None: break
-                    if gri is not None:
-                        try:
-                            pid, _ = gri(model_inputs["input_ids"], model_inputs.get("image_grid_thw"),
-                                         model_inputs.get("video_grid_thw"), model_inputs.get("attention_mask"))
-                            # pid: [3, B, seq] (mrope: temporal,h,w)
-                            for d, nm in enumerate(["t", "h", "w"]):
-                                vals = [int(pid[d, 0, p]) for p in pos4]
-                                mono = all(vals[k + 1] > vals[k] for k in range(3))
-                                print(f"[posprobe] position_ids[{nm}] at carriers={vals} monotonic_incr={mono}", flush=True)
-                        except Exception as _e:
-                            print(f"[posprobe] get_rope_index failed: {type(_e).__name__} {str(_e)[:100]}", flush=True)
-                    # per-layer pairwise hidden cosine + centered residual + SVD effective rank
-                    hs = getattr(outputs, "hidden_states", None)
-                    if hs is not None:
-                        nL = len(hs)
-                        sel = sorted(set([0, nL // 4, nL // 2, 3 * nL // 4, nL - 1]))
-                        for li in sel:
-                            H = hs[li][0].index_select(0, _t.tensor(pos4, device=hs[li].device)).float()  # [4,D]
-                            Hn = H / (H.norm(dim=1, keepdim=True) + 1e-6)
-                            C = Hn @ Hn.t(); raw = C[~_t.eye(4, dtype=_t.bool, device=C.device)].mean()
-                            hbar = H.mean(0, keepdim=True); Hc = H - hbar
-                            Rn = Hc / (Hc.norm(dim=1, keepdim=True) + 1e-6)
-                            Cr = Rn @ Rn.t(); rescos = Cr[~_t.eye(4, dtype=_t.bool, device=Cr.device)].mean()
-                            sv = _t.linalg.svdvals(Hc)                      # [4] singular values of centered matrix
-                            e = (sv ** 2) / (sv ** 2).sum().clamp_min(1e-9)
-                            eff_rank = float(_t.exp(-(e * (e + 1e-12).log()).sum()))  # participation ratio (exp entropy)
-                            rmag = float((Hc.norm(dim=1).mean()) / (hbar.norm() + 1e-6))
-                            print(f"[posprobe] layer {li:2d}/{nL-1}: rawcos={float(raw):.4f} rescos={float(rescos):.4f} "
-                                  f"eff_rank={eff_rank:.3f} svals={[round(float(x),1) for x in sv]} residmag/sharedmag={rmag:.4f}", flush=True)
-                    else:
-                        print("[posprobe] outputs.hidden_states is None (set output_hidden_states)", flush=True)
-            except Exception as _e:
-                print(f"[posprobe] ERROR {type(_e).__name__}: {str(_e)[:160]}", flush=True)
-        # ===== end EXP 1 probe =====
 
         def _compute_weighted_text_ce_loss(model_outputs, ce_inputs):
             raw_loss = getattr(model_outputs, "loss", None)
@@ -2522,36 +1334,13 @@ class CoMTTrainer(Seq2SeqTrainer):
                     )
             return float(getattr(self.finetuning_args, "ce_loss_weight", 1.0)) * raw_loss
 
-        _gp_mu, _gp_lambda = self._ground_pressure_weights()
-        if bool(getattr(self.finetuning_args, "enable_ground_pressure", False)) and self.is_world_process_zero():
-            _gp_step = int(getattr(getattr(self, "state", None), "global_step", 0))
-            if _gp_step % 20 == 0:
-                logger.info_rank0(f"[ground_pressure] step={_gp_step} mu(image_CE)={_gp_mu:.3f} lambda(inject_CE)={_gp_lambda:.3f}")
-        _v54b = bool(getattr(self.finetuning_args, "v54b_three_forward", False))
-        # v70 ablation (env COMT_V70_NO_REINJECT=1): NO re-injection, NO carriers. Two forwards only —
-        # Forward-2 = image-visible (this `outputs`: grounding/visual-token losses + answer CE + KL teacher,
-        # requires v54b_three_forward=false so `_kl_teacher_out = outputs`); Forward-3 = image-BLIND student
-        # built by the v34 block but with the carrier/gist/point injection SKIPPED (pure text) + KL to F2.
-        _v70_blind = bool(os.environ.get("COMT_V70_NO_REINJECT"))
-        if _v54b:
-            # v54b THREE-FORWARD: Forward-1 (`outputs`) is the EXTRACTOR only — it produces the pad
-            # hidden states (for carrier filling) and the grounding losses. Its answer CE is dropped;
-            # the mu-weighted answer CE moves to the image-visible TEACHER (Forward-2) built in the
-            # v34 block. Zero-connected placeholder keeps text_ce_loss a live tensor for DDP parity.
-            text_ce_loss = 0.0 * _compute_weighted_text_ce_loss(outputs, model_inputs)
-        else:
-            text_ce_loss = _gp_mu * _compute_weighted_text_ce_loss(outputs, model_inputs)
+        text_ce_loss = _compute_weighted_text_ce_loss(outputs, model_inputs)
 
         anchor_out = {
             "sam_bce_loss": text_ce_loss.new_zeros(()),
             "sam_dice_loss": text_ce_loss.new_zeros(()),
             "sam_alignment_loss": text_ce_loss.new_zeros(()),
-            "sam_quantizer_loss": text_ce_loss.new_zeros(()),
-            "sam_prompt_distill_loss": text_ce_loss.new_zeros(()),
-            "depth_alignment_loss": text_ce_loss.new_zeros(()),
-            "depth_quantizer_loss": text_ce_loss.new_zeros(()),
             "sam_active": text_ce_loss.new_zeros(()),
-            "depth_active": text_ce_loss.new_zeros(()),
             "pointer_ref_loss": text_ce_loss.new_zeros(()),
             "pointer_ref_n": text_ce_loss.new_zeros(()),
             "pointer_ref_correct": text_ce_loss.new_zeros(()),
@@ -2562,7 +1351,7 @@ class CoMTTrainer(Seq2SeqTrainer):
                 pointer_targets=inputs.get("pointer_targets"),
                 pointer_token_id=self._resolve_pointer_token_id(),
             )
-        if run_anchor_supervision or run_inline_teacher_rerun or run_visual_reinjection:
+        if run_anchor_supervision:
             if getattr(self.finetuning_args, "finetuning_type", None) == "lora":
                 anchor_out = self.anchor_supervisor(
                     input_ids=inputs["input_ids"],
@@ -2571,8 +1360,6 @@ class CoMTTrainer(Seq2SeqTrainer):
                     images=inputs.get("images"),
                     sam3_segment_prompts=inputs.get("sam3_segment_prompts"),
                     sam3_precomputed_masks_file=inputs.get("sam3_precomputed_masks_file"),
-                    export_visual_thoughts=(run_inline_teacher_rerun or run_visual_reinjection),
-                    export_back_projections=run_any_backproj,
                     **_ptr_kwargs,
                 )
             else:
@@ -2591,588 +1378,14 @@ class CoMTTrainer(Seq2SeqTrainer):
                         images=inputs.get("images"),
                         sam3_segment_prompts=inputs.get("sam3_segment_prompts"),
                         sam3_precomputed_masks_file=inputs.get("sam3_precomputed_masks_file"),
-                        export_visual_thoughts=(run_inline_teacher_rerun or run_visual_reinjection),
-                        export_back_projections=run_any_backproj,
                         **_ptr_kwargs,
                     )
 
-        inline_student_region_ce = None
-        inline_teacher_region_ce = None
-        inline_behavior_kl_loss = None
-        inline_teacher_gate = None
-        inline_usage_student_region_ce = None
-        inline_usage_ablated_region_ce = None
-        inline_usage_delta_ce = None
-        inline_behavior_kl_weight = float(getattr(self.finetuning_args, "inline_behavior_kl_weight", 0.0))
-        rerun_embed_dtype = outputs.hidden_states[-1].dtype if getattr(outputs, "hidden_states", None) else None
-        inline_region_mask = None
-        if run_inline_teacher_rerun:
-            with torch.inference_mode():
-                base_inputs_embeds = raw_model.get_input_embeddings()(model_inputs["input_ids"])
-                if rerun_embed_dtype is not None and base_inputs_embeds.dtype != rerun_embed_dtype:
-                    base_inputs_embeds = base_inputs_embeds.to(dtype=rerun_embed_dtype)
-                teacher_inline_inputs_embeds = self._replace_inline_anchor_embeddings(
-                    base_inputs_embeds,
-                    model_inputs["input_ids"],
-                    model_inputs.get("labels"),
-                    anchor_out,
-                )
-            teacher_inputs = dict(model_inputs)
-            teacher_inputs.pop("input_ids", None)
-            teacher_inputs["inputs_embeds"] = teacher_inline_inputs_embeds
-            if removed_position_ids is not None:
-                teacher_inputs["position_ids"] = self._make_tensor_contiguous(removed_position_ids, force_clone=True)
-            if removed_rope_deltas is not None:
-                teacher_inputs["rope_deltas"] = self._make_tensor_contiguous(removed_rope_deltas, force_clone=True)
-            if model_type in {"qwen3_vl", "qwen3_vl_moe", "qwen2_5_vl"}:
-                if teacher_inputs.get("position_ids") is None:
-                    raise ValueError(
-                        "v14 inline teacher rerun with Qwen3-VL requires `position_ids` for the second pass because "
-                        "`inputs_embeds` replaces `input_ids`."
-                    )
-                teacher_inputs = self._normalize_qwen_vl_inputs(teacher_inputs)
-
-            try:
-                with torch.inference_mode():
-                    teacher_outputs = model(**teacher_inputs, output_hidden_states=False)
-            except Exception as error:
-                self._log_model_forward_failure(
-                    raw_model,
-                    teacher_inputs,
-                    error,
-                    extra_tensors={
-                        "inline_teacher_inputs_embeds": teacher_inline_inputs_embeds,
-                    },
-                )
-                raise
-
-            inline_region_mask = self._select_inline_behavior_kl_positions(
-                model_inputs.get("input_ids"),
-                model_inputs.get("labels"),
-            )
-            inline_student_region_ce = self._compute_masked_ce_loss(
-                getattr(outputs, "logits", None),
-                model_inputs.get("labels"),
-                inline_region_mask,
-            )
-            inline_teacher_region_ce = self._compute_masked_ce_loss(
-                getattr(teacher_outputs, "logits", None),
-                teacher_inputs.get("labels"),
-                inline_region_mask,
-            )
-            inline_teacher_gate, teacher_gate_passed = self._compute_inline_teacher_gate(
-                inline_student_region_ce,
-                inline_teacher_region_ce,
-            )
-            if teacher_gate_passed and inline_behavior_kl_weight > 0.0:
-                inline_behavior_kl_loss = self._compute_masked_kl_loss(
-                    getattr(outputs, "logits", None),
-                    getattr(teacher_outputs, "logits", None),
-                    inline_region_mask,
-                    temperature=float(getattr(self.finetuning_args, "inline_behavior_kl_temperature", 1.0)),
-                )
-
-        if run_inline_usage_ablation:
-            if inline_region_mask is None:
-                inline_region_mask = self._select_inline_behavior_kl_positions(
-                    model_inputs.get("input_ids"),
-                    model_inputs.get("labels"),
-                )
-            inline_usage_student_region_ce = self._compute_masked_ce_loss(
-                getattr(outputs, "logits", None),
-                model_inputs.get("labels"),
-                inline_region_mask,
-            )
-            with torch.inference_mode():
-                base_inputs_embeds = raw_model.get_input_embeddings()(model_inputs["input_ids"])
-                if rerun_embed_dtype is not None and base_inputs_embeds.dtype != rerun_embed_dtype:
-                    base_inputs_embeds = base_inputs_embeds.to(dtype=rerun_embed_dtype)
-                ablated_inputs_embeds, ablated_position_count = self._apply_inline_usage_ablation(
-                    base_inputs_embeds,
-                    model_inputs.get("input_ids"),
-                    model_inputs.get("labels"),
-                )
-                if ablated_position_count > 0:
-                    ablated_inputs = dict(model_inputs)
-                    ablated_inputs.pop("input_ids", None)
-                    ablated_inputs["inputs_embeds"] = ablated_inputs_embeds
-                    if removed_position_ids is not None:
-                        ablated_inputs["position_ids"] = self._make_tensor_contiguous(
-                            removed_position_ids, force_clone=True
-                        )
-                    if removed_rope_deltas is not None:
-                        ablated_inputs["rope_deltas"] = self._make_tensor_contiguous(
-                            removed_rope_deltas, force_clone=True
-                        )
-                    if model_type in {"qwen3_vl", "qwen3_vl_moe", "qwen2_5_vl"}:
-                        if ablated_inputs.get("position_ids") is None:
-                            raise ValueError(
-                                "Inline usage ablation with Qwen3-VL requires `position_ids` because "
-                                "`inputs_embeds` replaces `input_ids`."
-                            )
-                        ablated_inputs = self._normalize_qwen_vl_inputs(ablated_inputs)
-
-                    try:
-                        ablated_outputs = model(**ablated_inputs, output_hidden_states=False)
-                    except Exception as error:
-                        self._log_model_forward_failure(
-                            raw_model,
-                            ablated_inputs,
-                            error,
-                            extra_tensors={
-                                "inline_usage_ablated_inputs_embeds": ablated_inputs_embeds,
-                            },
-                        )
-                        raise
-                    inline_usage_ablated_region_ce = self._compute_masked_ce_loss(
-                        getattr(ablated_outputs, "logits", None),
-                        ablated_inputs.get("labels"),
-                        inline_region_mask,
-                    )
-                    if inline_usage_student_region_ce is not None and inline_usage_ablated_region_ce is not None:
-                        inline_usage_delta_ce = inline_usage_ablated_region_ce - inline_usage_student_region_ce
-
-        if run_visual_reinjection:
-            visual_tokens = self._build_visual_token_block(anchor_out=anchor_out)
-            if visual_tokens is None:
-                raise ValueError("Visual token reinjection was enabled but no visual token block could be built.")
-
-            with torch.inference_mode():
-                base_inputs_embeds = raw_model.get_input_embeddings()(model_inputs["input_ids"])
-                if rerun_embed_dtype is not None and base_inputs_embeds.dtype != rerun_embed_dtype:
-                    base_inputs_embeds = base_inputs_embeds.to(dtype=rerun_embed_dtype)
-                reinjected_inputs_embeds = self._replace_visual_placeholder_embeddings(
-                    base_inputs_embeds,
-                    model_inputs["input_ids"],
-                    visual_tokens,
-                )
-            reinjected_inputs = dict(model_inputs)
-            reinjected_inputs.pop("input_ids", None)
-            reinjected_inputs["inputs_embeds"] = reinjected_inputs_embeds
-            if removed_position_ids is not None:
-                reinjected_inputs["position_ids"] = self._make_tensor_contiguous(removed_position_ids, force_clone=True)
-            if removed_rope_deltas is not None:
-                reinjected_inputs["rope_deltas"] = self._make_tensor_contiguous(removed_rope_deltas, force_clone=True)
-            if model_type in {"qwen3_vl", "qwen3_vl_moe", "qwen2_5_vl"}:
-                if reinjected_inputs.get("position_ids") is None:
-                    raise ValueError(
-                        "v14A reinjection with Qwen3-VL requires `position_ids` for the second pass because "
-                        "`inputs_embeds` replaces `input_ids`."
-                    )
-                reinjected_inputs = self._normalize_qwen_vl_inputs(reinjected_inputs)
-
-            try:
-                reinjected_outputs = model(**reinjected_inputs, output_hidden_states=False)
-            except Exception as error:
-                self._log_model_forward_failure(
-                    raw_model,
-                    reinjected_inputs,
-                    error,
-                    extra_tensors={
-                        "visual_tokens": visual_tokens,
-                    },
-                )
-                raise
-            text_ce_loss = _compute_weighted_text_ce_loss(reinjected_outputs, reinjected_inputs)
-            outputs = reinjected_outputs
-
-        sam_backproj_ce = text_ce_loss.new_zeros(())
-        depth_backproj_ce = text_ce_loss.new_zeros(())
-        if run_any_backproj:
-            sam_back_projections = anchor_out.get("sam_back_projections") if run_sam_backproj else None
-            depth_back_projections = anchor_out.get("depth_back_projections") if run_depth_backproj else None
-            has_sam_backproj = sam_back_projections is not None and any(len(s) > 0 for s in sam_back_projections)
-            has_depth_backproj = depth_back_projections is not None and any(len(s) > 0 for s in depth_back_projections)
-            has_any_backproj = has_sam_backproj or has_depth_backproj
-
-            # Always build the second-pass inputs regardless of has_any_backproj.
-            # Both DDP workers must execute the same number of forward/backward passes;
-            # if only the worker with anchor tokens runs the second pass, the DDP reducer's
-            # find_unused_parameters AllReduce will deadlock waiting for the other worker.
-            with torch.no_grad():
-                base_inputs_embeds = raw_model.get_input_embeddings()(model_inputs["input_ids"])
-                if rerun_embed_dtype is not None and base_inputs_embeds.dtype != rerun_embed_dtype:
-                    base_inputs_embeds = base_inputs_embeds.to(dtype=rerun_embed_dtype)
-
-            backproj_inputs = dict(model_inputs)
-            backproj_inputs.pop("input_ids", None)
-            # Remove raw visual inputs: inputs_embeds already has visual features merged from
-            # the first pass. Keeping pixel_values would cause Qwen3-VL to re-encode images
-            # and call get_placeholder_mask(input_ids=None, ...) which uses embedding comparison
-            # — vulnerable to phantom dcode token rows that are bit-for-bit equal to image_pad.
-            for _vk in ("pixel_values", "pixel_values_videos", "image_grid_thw", "video_grid_thw"):
-                backproj_inputs.pop(_vk, None)
-
-            if has_any_backproj:
-                B, T, H = base_inputs_embeds.shape
-                flat_base = base_inputs_embeds.detach().view(-1, H)
-
-                # Collect all (flat_position, embedding) pairs from both SAM and depth branches.
-                all_flat_indices: list[torch.Tensor] = []
-                all_back_embeds: list[torch.Tensor] = []
-
-                if has_sam_backproj:
-                    for sample_idx, sample_spans in enumerate(sam_back_projections):
-                        for pad_positions, back_proj in sample_spans:
-                            flat_idx = pad_positions.to(device=flat_base.device) + sample_idx * T
-                            all_flat_indices.append(flat_idx)
-                            all_back_embeds.append(
-                                back_proj.expand(int(pad_positions.numel()), -1).to(
-                                    device=flat_base.device, dtype=flat_base.dtype
-                                )
-                            )
-
-                if has_depth_backproj:
-                    for sample_idx, sample_groups in enumerate(depth_back_projections):
-                        for pad_positions, back_proj in sample_groups:
-                            flat_idx = pad_positions.to(device=flat_base.device) + sample_idx * T
-                            all_flat_indices.append(flat_idx)
-                            all_back_embeds.append(
-                                back_proj.expand(int(pad_positions.numel()), -1).to(
-                                    device=flat_base.device, dtype=flat_base.dtype
-                                )
-                            )
-
-                all_flat_idx_t = torch.cat(all_flat_indices, dim=0)
-                all_back_embeds_t = torch.cat(all_back_embeds, dim=0)
-
-                # index_put (non-in-place) creates a new tensor; gradient flows through back embeds.
-                flat_result = flat_base.index_put((all_flat_idx_t,), all_back_embeds_t, accumulate=False)
-                backproj_inputs["inputs_embeds"] = flat_result.view(B, T, H)
-            else:
-                # No backproj positions this batch: use original embeddings (detached).
-                backproj_inputs["inputs_embeds"] = base_inputs_embeds.detach()
-
-            if removed_position_ids is not None:
-                backproj_inputs["position_ids"] = self._make_tensor_contiguous(
-                    removed_position_ids, force_clone=True
-                )
-            if removed_rope_deltas is not None:
-                backproj_inputs["rope_deltas"] = self._make_tensor_contiguous(
-                    removed_rope_deltas, force_clone=True
-                )
-            if model_type in {"qwen3_vl", "qwen3_vl_moe", "qwen2_5_vl"}:
-                if backproj_inputs.get("position_ids") is None:
-                    raise ValueError(
-                        "Back-projection with Qwen3-VL requires `position_ids` for the second pass."
-                    )
-                backproj_inputs = self._normalize_qwen_vl_inputs(backproj_inputs)
-
-            try:
-                backproj_outputs = model(**backproj_inputs, output_hidden_states=False)
-            except Exception as error:
-                self._log_model_forward_failure(
-                    raw_model, backproj_inputs, error,
-                    extra_tensors={"backproj_inputs_embeds": backproj_inputs["inputs_embeds"]},
-                )
-                raise
-
-            if has_any_backproj:
-                # Single CE loss from the joint second pass (SAM + depth pads replaced together).
-                # Apply once; use sam_backproj_ce_weight when SAM is active, else depth_backproj_ce_weight.
-                backproj_ce_raw = _compute_weighted_text_ce_loss(backproj_outputs, backproj_inputs)
-                if has_sam_backproj:
-                    sam_backproj_ce = backproj_ce_raw
-                if has_depth_backproj:
-                    depth_backproj_ce = backproj_ce_raw
-                if has_sam_backproj:
-                    backproj_weight = float(getattr(self.finetuning_args, "sam_backproj_ce_weight", 1.0))
-                else:
-                    backproj_weight = float(getattr(self.finetuning_args, "depth_backproj_ce_weight", 1.0))
-                text_ce_loss = text_ce_loss + backproj_weight * backproj_ce_raw
-            else:
-                # No loss contribution, but add 0 * logit so backward still traverses all
-                # model weights and DDP's autograd hooks fire on every worker every step.
-                text_ce_loss = text_ce_loss + 0.0 * backproj_outputs.logits.view(-1)[:1].sum()
-
-        # ── v34 mask-inject: write raw pad hidden_states[-1] into the trailing carrier
-        # (<|visual_token|>) positions, run a 2nd pass, add its answer CE. No W_back.
-        # DDP-safe: every worker always runs the 2nd forward when the flag is on.
-        v34_inject_ce = text_ce_loss.new_zeros(())
-        if (run_v34_direct_inject or _v70_blind) and getattr(outputs, "hidden_states", None) is not None:
-            _anchor_ids = self._get_anchor_special_token_ids()
-            _sam_pad_id = _anchor_ids.get("sam_pad")
-            _depth_pad_id = _anchor_ids.get("depth_pad")
-            _dino_pad_id = _anchor_ids.get("dino_pad")
-            # gist channels are now CARRIER-reinjected too (data appends <|visual_token|> after
-            # each <gdino>/<gdepth> span). Include their pads in the 1:1 pad->carrier mapping.
-            _carrier_all_channels = bool(getattr(self.finetuning_args, "carrier_reinject_all_channels", False))
-            _gdino_pad_id_c = _anchor_ids.get("gdino_pad") if _carrier_all_channels else None
-            _gdepth_pad_id_c = _anchor_ids.get("gdepth_pad") if _carrier_all_channels else None
-            _carrier_id = self._resolve_special_token_id(VISUAL_TOKEN)
-            _seq_ids = inputs["input_ids"]
-            _H = outputs.hidden_states[-1]  # [B, T, Hd] pass-1 finals (aligned pad reps)
-            _detach_consume = bool(getattr(self.finetuning_args, "v34_detach_consume", False))
-
-            with torch.no_grad():
-                v34_base_embeds = raw_model.get_input_embeddings()(model_inputs["input_ids"])
-                if rerun_embed_dtype is not None and v34_base_embeds.dtype != rerun_embed_dtype:
-                    v34_base_embeds = v34_base_embeds.to(dtype=rerun_embed_dtype)
-
-            B34, T34, H34 = v34_base_embeds.shape
-            v34_flat = v34_base_embeds.detach().reshape(-1, H34)
-
-            v34_idx: list[torch.Tensor] = []
-            v34_val: list[torch.Tensor] = []
-            if _carrier_id is not None and not _v70_blind:
-                for _b in range(B34):
-                    _row = _seq_ids[_b]
-                    _pad_mask = torch.zeros_like(_row, dtype=torch.bool)
-                    if _sam_pad_id is not None:
-                        _pad_mask |= _row == _sam_pad_id
-                    if _depth_pad_id is not None:
-                        _pad_mask |= _row == _depth_pad_id
-                    if _dino_pad_id is not None:
-                        _pad_mask |= _row == _dino_pad_id
-                    if _gdino_pad_id_c is not None:
-                        _pad_mask |= _row == _gdino_pad_id_c
-                    if _gdepth_pad_id_c is not None:
-                        _pad_mask |= _row == _gdepth_pad_id_c
-                    _pad_pos = _pad_mask.nonzero(as_tuple=False).flatten()
-                    _car_pos = (_row == _carrier_id).nonzero(as_tuple=False).flatten()
-                    _n = int(min(_pad_pos.numel(), _car_pos.numel()))
-                    if not getattr(self, "_v53_carrier_dbg", False) and self.is_world_process_zero():
-                        _cnt = lambda tid: int((_row == tid).sum()) if tid is not None else 0
-                        logger.info_rank0(
-                            f"[v53 carrier-inject] pads={_pad_pos.numel()} carriers={_car_pos.numel()} mapped={_n} | "
-                            f"sam={_cnt(_sam_pad_id)} dino={_cnt(_dino_pad_id)} gdino={_cnt(_gdino_pad_id_c)} "
-                            f"gdepth={_cnt(_gdepth_pad_id_c)} all_channels={_carrier_all_channels}"
-                        )
-                        self._v53_carrier_dbg = True
-                    if _n == 0:
-                        continue
-                    # 1:1 by sequence order (data emits CARRIER*k right after each span's k pads).
-                    _feat = _H[_b].index_select(0, _pad_pos[:_n].to(_H.device))
-                    if _detach_consume:
-                        _feat = _feat.detach()
-                    v34_idx.append((_car_pos[:_n].to(v34_flat.device) + _b * T34))
-                    v34_val.append(_feat.to(device=v34_flat.device, dtype=v34_flat.dtype))
-
-            # inline point re-injection — fill <point_pad> carriers with the REFERENCED
-            # SAM anchor's pass-1 hidden (pointer-target mapping), appended to the same index_put.
-            if bool(getattr(self.finetuning_args, "enable_point_reinjection", False)) and not _v70_blind:
-                _pt_idx, _pt_val = self._build_point_carrier_pairs(
-                    input_ids=_seq_ids,
-                    pass1_finals=_H,
-                    labels=inputs.get("labels"),
-                    pointer_targets=inputs.get("pointer_targets"),
-                    base_T=T34,
-                )
-                for _ii, _vv in zip(_pt_idx, _pt_val):
-                    v34_idx.append(_ii.to(v34_flat.device))
-                    v34_val.append(_vv.to(device=v34_flat.device, dtype=v34_flat.dtype))
-
-            # v51 GIST self-injection: the inject forward is image-blind, so the global-gist pads
-            # (which read the image via attention in pass-1) would go dead. Write their pass-1
-            # hiddens back into their OWN positions so gist still influences the answer here.
-            _gdino_pad_id = _anchor_ids.get("gdino_pad")
-            _gdepth_pad_id = _anchor_ids.get("gdepth_pad")
-            # when gist is carrier-reinjected, SKIP self-injection (the pads' hiddens now flow
-            # into their <|visual_token|> carriers above, so self-inject would double-count).
-            # v70 (COMT_V70_NO_REINJECT): NO <|visual_token|> carriers, but the image-blind student MUST
-            # still SEE the image THROUGH the grounding tokens. Self-inject EVERY grounding pad's pass-1
-            # (image-visible) hidden into its OWN position in the blind forward (KV copy). This is the
-            # causal bottleneck WITHOUT carriers — the answer routes visual evidence through the grounding
-            # pads only. (Fixes the fully-blind bug where the dominant lambda objective had no visual channel.)
-            if _v70_blind:
-                _gist_ids = [i for i in (_sam_pad_id, _dino_pad_id, _gdino_pad_id, _gdepth_pad_id, _depth_pad_id) if i is not None]
-            else:
-                _gist_ids = [] if _carrier_all_channels else [i for i in (_gdino_pad_id, _gdepth_pad_id) if i is not None]
-            if _gist_ids:
-                _v70_dbg_n = 0
-                for _b in range(B34):
-                    _row = _seq_ids[_b]
-                    _gm = torch.zeros_like(_row, dtype=torch.bool)
-                    for _gi in _gist_ids:
-                        _gm |= _row == _gi
-                    _gpos = _gm.nonzero(as_tuple=False).flatten()
-                    _v70_dbg_n += int(_gpos.numel())
-                    if _gpos.numel() == 0:
-                        continue
-                    _gfeat = _H[_b].index_select(0, _gpos.to(_H.device))
-                    if _detach_consume:
-                        _gfeat = _gfeat.detach()
-                    v34_idx.append((_gpos.to(v34_flat.device) + _b * T34))
-                    v34_val.append(_gfeat.to(device=v34_flat.device, dtype=v34_flat.dtype))
-                if _v70_blind and not getattr(self, "_v70_selfinj_dbg", False) and self.is_world_process_zero():
-                    logger.info_rank0(f"[v70 self-inject] grounding-pad KV copied into blind forward: {_v70_dbg_n} pads (ids={_gist_ids})")
-                    self._v70_selfinj_dbg = True
-
-            v34_inputs = dict(model_inputs)
-            v34_inputs.pop("input_ids", None)
-            for _vk in ("pixel_values", "pixel_values_videos", "image_grid_thw", "video_grid_thw"):
-                v34_inputs.pop(_vk, None)
-
-            if v34_idx:
-                v34_flat = v34_flat.index_put((torch.cat(v34_idx),), torch.cat(v34_val), accumulate=False)
-            v34_inputs["inputs_embeds"] = v34_flat.view(B34, T34, H34)
-            if removed_position_ids is not None:
-                v34_inputs["position_ids"] = self._make_tensor_contiguous(removed_position_ids, force_clone=True)
-            if removed_rope_deltas is not None:
-                v34_inputs["rope_deltas"] = self._make_tensor_contiguous(removed_rope_deltas, force_clone=True)
-            if model_type in {"qwen3_vl", "qwen3_vl_moe", "qwen2_5_vl"}:
-                if v34_inputs.get("position_ids") is None:
-                    raise ValueError("v34 direct-inject with Qwen3-VL requires `position_ids` for the second pass.")
-                v34_inputs = self._normalize_qwen_vl_inputs(v34_inputs)
-
-            try:
-                v34_outputs = model(**v34_inputs, output_hidden_states=False)   # Forward-3 STUDENT (blind + carriers)
-            except Exception as error:
-                self._log_model_forward_failure(
-                    raw_model, v34_inputs, error,
-                    extra_tensors={"v34_inputs_embeds": v34_inputs["inputs_embeds"]},
-                )
-                raise
-
-            # v54b Forward-2 TEACHER: image VISIBLE + the SAME filled carriers as the student. The ONLY
-            # difference vs the student is image visibility, so KL(teacher||student) isolates exactly the
-            # image's contribution beyond the carriers. The carriers come from v34_flat (connected to the
-            # Forward-1 pad hiddens when v34_detach_consume=False), so student-CE + KL gradients flow back
-            # to the EXTRACTOR (train it to WRITE useful carriers), not only to the student (read them).
-            teacher_outputs = None
-            teacher_inputs = None
-            if _v54b and _iter_active:
-                # v65 MERGE: the extractor forward (over the fixed-point fully-filled context, image
-                # VISIBLE) already IS the teacher — its carriers equal the student's v34_flat carriers
-                # (fixed point) and it saw the image. Reuse it instead of a separate teacher forward.
-                teacher_outputs = outputs
-                teacher_inputs = _iter_ctx_inputs
-            elif _v54b:
-                teacher_inputs = dict(model_inputs)          # KEEPS pixel_values/image_grid_thw (image visible)
-                teacher_inputs.pop("input_ids", None)
-                teacher_inputs["inputs_embeds"] = v34_flat.view(B34, T34, H34)   # identical filled carriers
-                if removed_position_ids is not None:
-                    teacher_inputs["position_ids"] = self._make_tensor_contiguous(removed_position_ids, force_clone=True)
-                if removed_rope_deltas is not None:
-                    teacher_inputs["rope_deltas"] = self._make_tensor_contiguous(removed_rope_deltas, force_clone=True)
-                if model_type in {"qwen3_vl", "qwen3_vl_moe", "qwen2_5_vl"}:
-                    teacher_inputs = self._normalize_qwen_vl_inputs(teacher_inputs)
-                try:
-                    teacher_outputs = model(**teacher_inputs, output_hidden_states=False)
-                except Exception as error:
-                    self._log_model_forward_failure(
-                        raw_model, teacher_inputs, error,
-                        extra_tensors={"v54b_teacher_inputs_embeds": teacher_inputs["inputs_embeds"]},
-                    )
-                    raise
-
-            if v34_idx or _v70_blind:
-                # STUDENT CE (Forward-3, image-blind + carriers) — the MAIN objective (lambda).
-                v34_inject_ce = _compute_weighted_text_ce_loss(v34_outputs, v34_inputs)
-                text_ce_loss = text_ce_loss + _gp_lambda * v34_inject_ce
-                self._wandb_student_ce = float(v34_inject_ce)   # v54b wandb: image-blind student CE
-                self._wandb_mu = float(_gp_mu); self._wandb_lambda = float(_gp_lambda)
-                if _v54b:
-                    # TEACHER CE (Forward-2, image + carriers) — small mu, only stabilizes the teacher.
-                    _teacher_ce = _compute_weighted_text_ce_loss(teacher_outputs, teacher_inputs)
-                    text_ce_loss = text_ce_loss + _gp_mu * _teacher_ce
-                    self._wandb_teacher_ce = float(_teacher_ce)   # v54b wandb: image+carrier teacher CE
-                # CROSS-PASS KL. v54b target = image+carrier TEACHER (clean, isolates the image);
-                # v54a fallback = pass-1 (image + blank carriers, messy). Teacher detached inside
-                # _compute_masked_kl_loss -> KL gradient flows only to the student (+ extractor via carriers).
-                _kl_teacher_out = teacher_outputs if _v54b else outputs
-                _kl_teacher_in = teacher_inputs if _v54b else model_inputs
-                # Track 2 (COMT_EMA_TEACHER=1; requires use_lora_ema=true): replace the same-step teacher
-                # with an EMA-WEIGHTS image-visible forward — a BYOL/MoCo-style smoother target. Reuses the
-                # LoraEmaCallback shadow: swap EMA in -> no_grad forward -> swap back (KL grad flows only to
-                # the student, teacher is detached). Env-gated: fully inert when COMT_EMA_TEACHER is unset.
-                if os.environ.get("COMT_EMA_TEACHER") and _kl_teacher_out is not None and _kl_teacher_in is not None:
-                    _ema_cb = next((c for c in getattr(self.callback_handler, "callbacks", [])
-                                    if type(c).__name__ == "LoraEmaCallback"), None)
-                    if _ema_cb is not None and getattr(_ema_cb, "_initialized", False) and getattr(_ema_cb, "_ema", None):
-                        _raw = self.accelerator.unwrap_model(model)
-                        _ema_cb._apply_ema_to_model(_raw)
-                        try:
-                            with torch.no_grad():
-                                _kl_teacher_out = model(**_kl_teacher_in, output_hidden_states=False)
-                        finally:
-                            _ema_cb._restore_model(_raw)
-                        if not getattr(self, "_ema_teacher_dbg", False) and self.is_world_process_zero():
-                            logger.info_rank0("[EMA-teacher] KL teacher = EMA-LoRA image-visible forward (Track 2)")
-                            self._ema_teacher_dbg = True
-                _beta = float(getattr(self.finetuning_args, "v54_cross_pass_kl_weight", 0.0))
-                _gate_level = str(getattr(self.finetuning_args, "inline_teacher_gate_level", "batch")).strip().lower()
-                _probe_path = os.environ.get("COMT_CE_PROBE")
-                _kl_T = float(getattr(self.finetuning_args, "v54_cross_pass_kl_temperature", 1.0))
-                if (_beta > 0.0 or _probe_path) and _kl_teacher_out is not None:
-                    _kl_mask = self._select_inline_behavior_kl_positions(
-                        model_inputs.get("input_ids"), model_inputs.get("labels")
-                    )
-                    if _gate_level == "sample" or _probe_path:
-                        # ---- PER-SAMPLE gate (each sample's KL gated by its OWN teacher<student CE).
-                        # Batch gate averaged absence hallucination in; per-sample drops KL exactly on
-                        # samples where the image-teacher is WORSE than the blind student. Probe dumps here too.
-                        _margin = float(getattr(self.finetuning_args, "inline_teacher_gate_margin", 0.0))
-                        with torch.no_grad():
-                            _stu_ce_ps = self._compute_masked_ce_loss_persample(v34_outputs.logits, v34_inputs.get("labels"), _kl_mask)
-                            _tea_ce_ps = self._compute_masked_ce_loss_persample(_kl_teacher_out.logits, _kl_teacher_in.get("labels"), _kl_mask)
-                        _kl_ps = self._compute_masked_kl_loss_persample(
-                            v34_outputs.logits, _kl_teacher_out.logits, _kl_mask, temperature=_kl_T,
-                        )
-                        if _probe_path and _stu_ce_ps is not None and _tea_ce_ps is not None:
-                            self._probe_dump_ce(_probe_path, _stu_ce_ps, _tea_ce_ps, _kl_ps, _margin)
-                        if _gate_level == "sample" and _beta > 0.0 and _kl_ps is not None \
-                                and _stu_ce_ps is not None and _tea_ce_ps is not None:
-                            _finite = torch.isfinite(_stu_ce_ps) & torch.isfinite(_tea_ce_ps) & torch.isfinite(_kl_ps)
-                            _gate_ps = ((_tea_ce_ps < (_stu_ce_ps - _margin)) & _finite).to(_kl_ps.dtype).detach()
-                            _denom = _gate_ps.sum()
-                            _v54_kl = (_gate_ps * torch.nan_to_num(_kl_ps, nan=0.0)).sum() / _denom.clamp_min(1.0)
-                            text_ce_loss = text_ce_loss + _beta * _v54_kl   # gate already inside -> identical graph
-                            self._wandb_v54b_kl = float(_v54_kl)
-                            self._wandb_v54b_gate = float((_denom > 0).item())
-                            self._wandb_v54b_gate_frac = float((_denom / max(int(_gate_ps.numel()), 1)).item())
-                            self._wandb_v54b_beta = _beta
-                            if not getattr(self, "_v54_kl_dbg", False) and self.is_world_process_zero():
-                                logger.info_rank0(
-                                    f"[v54b 3fwd SAMPLE-gate KL] kl={float(_v54_kl):.4f} "
-                                    f"fired={int(_denom.item())}/{int(_gate_ps.numel())} "
-                                    f"stu_ce_ps={float(torch.nanmean(_stu_ce_ps)):.3f} "
-                                    f"tea_ce_ps={float(torch.nanmean(_tea_ce_ps)):.3f} "
-                                    f"mu={_gp_mu:.3f} lambda={_gp_lambda:.3f} beta={_beta}"
-                                )
-                                self._v54_kl_dbg = True
-                    else:
-                        # ---- BATCH gate (original v54b): one scalar 0/1 for the whole micro-batch.
-                        _stu_ce = self._compute_masked_ce_loss(v34_outputs.logits, v34_inputs.get("labels"), _kl_mask)
-                        _tea_ce = self._compute_masked_ce_loss(_kl_teacher_out.logits, _kl_teacher_in.get("labels"), _kl_mask)
-                        _v54_gate, _v54_pass = self._compute_inline_teacher_gate(_stu_ce, _tea_ce)
-                        _v54_kl = self._compute_masked_kl_loss(
-                            v34_outputs.logits, _kl_teacher_out.logits, _kl_mask, temperature=_kl_T,
-                        )
-                        if _v54_kl is not None and _beta > 0.0:
-                            # scalar gate multiplier (not a branch) -> identical graph across DDP workers.
-                            text_ce_loss = text_ce_loss + _beta * float(_v54_pass) * _v54_kl
-                            self._wandb_v54b_kl = float(_v54_kl)                 # v54b wandb: cross-pass KL
-                            self._wandb_v54b_gate = float(_v54_pass)
-                            self._wandb_v54b_beta = _beta
-                            if not getattr(self, "_v54_kl_dbg", False) and self.is_world_process_zero():
-                                _mode = "v54b 3fwd(img+carrier)" if _v54b else "v54a(pass1)"
-                                logger.info_rank0(
-                                    f"[{_mode} KL] kl={float(_v54_kl):.4f} gate={_v54_pass} "
-                                    f"stu_ce(blind)={float(_stu_ce) if _stu_ce is not None else float('nan'):.3f} "
-                                    f"tea_ce={float(_tea_ce) if _tea_ce is not None else float('nan'):.3f} "
-                                    f"mu={_gp_mu:.3f} lambda={_gp_lambda:.3f} beta={_beta}"
-                                )
-                                self._v54_kl_dbg = True
-            else:
-                # DDP parity: traverse student (and teacher) weights even when no carriers this micro-batch.
-                text_ce_loss = text_ce_loss + 0.0 * v34_outputs.logits.view(-1)[:1].sum()
-                if _v54b and teacher_outputs is not None:
-                    text_ce_loss = text_ce_loss + 0.0 * teacher_outputs.logits.view(-1)[:1].sum()
-
         anchor_loss_weight = float(getattr(self.finetuning_args, "anchor_loss_weight", 0.0))
         anchor_sam_weight = float(getattr(self.finetuning_args, "anchor_sam_weight", 1.0))
-        anchor_depth_weight = float(getattr(self.finetuning_args, "anchor_depth_weight", 1.0))
-        sam_quantizer_loss_weight = float(getattr(self.finetuning_args, "sam_quantizer_loss_weight", 0.0))
-        sam_prompt_distill_loss_weight = float(getattr(self.finetuning_args, "sam_prompt_distill_loss_weight", 0.0))
-        sam_prompt_distill_log_scale = bool(getattr(self.finetuning_args, "sam_prompt_distill_log_scale", False))
-        depth_quantizer_loss_weight = float(getattr(self.finetuning_args, "depth_quantizer_loss_weight", 0.0))
         object_depth_weight = float(getattr(self.finetuning_args, "object_depth_weight", 0.0))
         anchor_dino_weight = float(getattr(self.finetuning_args, "anchor_dino_weight", 0.0))
-        combined_anchor_loss = anchor_loss_weight * (
-            anchor_sam_weight * anchor_out["sam_alignment_loss"]
-            + anchor_depth_weight * anchor_out["depth_alignment_loss"]
-        )
+        combined_anchor_loss = anchor_loss_weight * (anchor_sam_weight * anchor_out["sam_alignment_loss"])
         # v86 <|sam_empty|>: spans that found nothing carry no mask, so the decoder loss above
         # never sees them. This is their whole grounding signal; without it the pads before
         # <|sam_empty|> get shaped by CE alone and stay indistinguishable from the ones before
@@ -3189,61 +1402,21 @@ class CoMTTrainer(Seq2SeqTrainer):
             gist_dino_weight * anchor_out.get("gist_dino_loss", text_ce_loss.new_zeros(()))
             + gist_depth_weight * anchor_out.get("gist_depth_loss", text_ce_loss.new_zeros(()))
         )
-        combined_quantizer_loss = (
-            sam_quantizer_loss_weight * anchor_out["sam_quantizer_loss"]
-            + depth_quantizer_loss_weight * anchor_out["depth_quantizer_loss"]
-        )
-        raw_distill = anchor_out["sam_prompt_distill_loss"]
-        scaled_distill = torch.log1p(raw_distill) if sam_prompt_distill_log_scale else raw_distill
-        combined_distill_loss = sam_prompt_distill_loss_weight * scaled_distill
-        if inline_teacher_gate is None:
-            inline_teacher_gate = text_ce_loss.new_zeros(())
-        if inline_behavior_kl_loss is None:
-            inline_behavior_kl_loss = text_ce_loss.new_zeros(())
-        combined_inline_behavior_kl_loss = inline_behavior_kl_weight * inline_teacher_gate * inline_behavior_kl_loss
         pointer_ref_loss = float(getattr(self.finetuning_args, "pointer_loss_weight", 0.1)) * anchor_out.get(
             "pointer_ref_loss", text_ce_loss.new_zeros(())
         )
         pointer_ref_n = int(anchor_out.get("pointer_ref_n", text_ce_loss.new_zeros(())).item())
         pointer_ref_correct = int(anchor_out.get("pointer_ref_correct", text_ce_loss.new_zeros(())).item())
-        loss = text_ce_loss + combined_anchor_loss + combined_quantizer_loss + combined_distill_loss + combined_inline_behavior_kl_loss + combined_object_depth_loss + combined_dino_loss + combined_gist_loss + pointer_ref_loss + combined_sam_empty_loss
-        inline_student_region_ce = text_ce_loss.new_tensor(float("nan")) if inline_student_region_ce is None else inline_student_region_ce
-        inline_teacher_region_ce = text_ce_loss.new_tensor(float("nan")) if inline_teacher_region_ce is None else inline_teacher_region_ce
-        inline_behavior_kl_loss = (
-            text_ce_loss.new_tensor(float("nan")) if inline_behavior_kl_loss is None else inline_behavior_kl_loss
-        )
-        inline_teacher_gate = text_ce_loss.new_tensor(float("nan")) if inline_teacher_gate is None else inline_teacher_gate
-        inline_usage_student_region_ce = (
-            text_ce_loss.new_tensor(float("nan"))
-            if inline_usage_student_region_ce is None
-            else inline_usage_student_region_ce
-        )
-        inline_usage_ablated_region_ce = (
-            text_ce_loss.new_tensor(float("nan"))
-            if inline_usage_ablated_region_ce is None
-            else inline_usage_ablated_region_ce
-        )
-        inline_usage_delta_ce = (
-            text_ce_loss.new_tensor(float("nan")) if inline_usage_delta_ce is None else inline_usage_delta_ce
-        )
-
+        loss = text_ce_loss + combined_anchor_loss + combined_object_depth_loss + combined_dino_loss + combined_gist_loss + pointer_ref_loss + combined_sam_empty_loss
         if self.is_world_process_zero() and (int(self.state.global_step) % max(1, int(self.args.logging_steps)) == 0):
             print(
                 f"TextCE: {text_ce_loss.item():.4f}; "
-                f"SAMBackprojCE: {sam_backproj_ce.item():.4f}; "
-                f"DepthBackprojCE: {depth_backproj_ce.item():.4f}; "
-                f"V34InjectCE: {v34_inject_ce.item():.4f}; "
                 f"SAMBCE: {anchor_out['sam_bce_loss'].item():.4f}; "
                 f"SAMDice: {anchor_out['sam_dice_loss'].item():.4f}; "
                 f"SAMAlign: {anchor_out['sam_alignment_loss'].item():.4f}; "
                 f"SamEmpty: {float(anchor_out.get('sam_empty_loss', 0.0) or 0.0):.4f}; "
                 f"SamEmptyActive: {float(anchor_out.get('sam_empty_active', 0.0) or 0.0):.0f}; "
-                f"SAMQuant: {anchor_out['sam_quantizer_loss'].item():.4f}; "
-                f"SAMDistill: {anchor_out['sam_prompt_distill_loss'].item():.4f}; "
-                f"DepthAlign: {anchor_out['depth_alignment_loss'].item():.4f}; "
-                f"DepthQuant: {anchor_out['depth_quantizer_loss'].item():.4f}; "
                 f"SAMActive: {anchor_out['sam_active'].item():.0f}; "
-                f"DepthActive: {anchor_out['depth_active'].item():.0f}; "
                 f"ObjDepth: {anchor_out.get('object_depth_loss', text_ce_loss.new_zeros(())).item():.4f}; "
                 f"ObjDepthActive: {anchor_out.get('object_depth_active', text_ce_loss.new_zeros(())).item():.0f}; "
                 f"Dino: {anchor_out.get('dino_loss', text_ce_loss.new_zeros(())).item():.4f}; "
@@ -3252,18 +1425,8 @@ class CoMTTrainer(Seq2SeqTrainer):
                 f"GistDepth: {anchor_out.get('gist_depth_loss', text_ce_loss.new_zeros(())).item():.4f}; "
                 f"GistDinoActive: {anchor_out.get('gist_dino_active', text_ce_loss.new_zeros(())).item():.0f}; "
                 f"AnchorWeighted: {combined_anchor_loss.item():.4f}; "
-                f"QuantWeighted: {combined_quantizer_loss.item():.4f}; "
-                f"DistillWeighted: {combined_distill_loss.item():.4f}; "
                 f"PtrRef: {pointer_ref_loss.item():.4f}; "
                 f"PtrAcc: {(pointer_ref_correct / pointer_ref_n) if pointer_ref_n else float('nan'):.2f}({pointer_ref_n}); "
-                f"InlineStudentPostAnchorCE: {inline_student_region_ce.item():.4f}; "
-                f"InlineTeacherPostAnchorCE: {inline_teacher_region_ce.item():.4f}; "
-                f"InlineTeacherGate: {inline_teacher_gate.item():.4f}; "
-                f"InlineBehaviorKL: {inline_behavior_kl_loss.item():.4f}; "
-                f"InlineKLWeighted: {combined_inline_behavior_kl_loss.item():.4f}; "
-                f"InlineUsageBasePostAnchorCE: {inline_usage_student_region_ce.item():.4f}; "
-                f"InlineUsageAblatedPostAnchorCE: {inline_usage_ablated_region_ce.item():.4f}; "
-                f"InlineUsageDeltaCE: {inline_usage_delta_ce.item():.4f}; "
                 f"Total: {loss.item():.4f}"
             )
 
@@ -3272,61 +1435,15 @@ class CoMTTrainer(Seq2SeqTrainer):
                 if self.is_world_process_zero():
                     step = int(self.state.global_step)
                     if step != self._last_wandb_step:
-                        # Deprecated feature channels: log ONLY when they carry signal (nonzero
-                        # finite). Keeps retired sections (v54b, quantizer, inline, depth-distill)
-                        # out of new wandb projects while auto-reviving if a flag is turned back on.
-                        _DEPRECATED_WANDB_KEYS = {
-                            "loss/sam_backproj_ce", "loss/depth_backproj_ce",
-                            "loss/sam_quantizer_loss", "loss/sam_prompt_distill_loss",
-                            "loss/depth_alignment_loss", "loss/depth_quantizer_loss",
-                            "loss/quantizer_weighted_loss", "loss/distill_weighted_loss",
-                            "loss/inline_behavior_kl", "loss/inline_behavior_kl_weighted",
-                            "loss/inline_student_post_anchor_ce", "loss/inline_teacher_post_anchor_ce",
-                            "loss/inline_usage_base_post_anchor_ce", "loss/inline_usage_ablated_post_anchor_ce",
-                            "loss/inline_usage_delta_ce", "anchor/inline_teacher_gate",
-                            "anchor/depth_active",
-                            "v54b/student_ce_blind", "v54b/teacher_ce_img_carrier",
-                            "v54b/cross_pass_kl", "v54b/kl_gate", "v54b/mu", "v54b/lambda", "v54b/beta",
-                        }
-                        def _filter_deprecated(d):
-                            import math as _math
-                            out = {}
-                            for k, v in d.items():
-                                if k in _DEPRECATED_WANDB_KEYS:
-                                    try:
-                                        fv = float(v)
-                                    except Exception:
-                                        continue
-                                    if fv == 0.0 or _math.isnan(fv) or _math.isinf(fv):
-                                        continue
-                                out[k] = v
-                            return out
                         wandb.log(
-                            _filter_deprecated({
+                            {
                                 "loss/text_ce_loss": text_ce_loss.item(),
-                                "loss/sam_backproj_ce": sam_backproj_ce.item(),
-                                "loss/depth_backproj_ce": depth_backproj_ce.item(),
                                 "loss/sam_bce_loss": anchor_out["sam_bce_loss"].item(),
                                 "loss/sam_dice_loss": anchor_out["sam_dice_loss"].item(),
                                 "loss/sam_alignment_loss": anchor_out["sam_alignment_loss"].item(),
-                                "loss/sam_quantizer_loss": anchor_out["sam_quantizer_loss"].item(),
-                                "loss/sam_prompt_distill_loss": anchor_out["sam_prompt_distill_loss"].item(),
-                                "loss/depth_alignment_loss": anchor_out["depth_alignment_loss"].item(),
-                                "loss/depth_quantizer_loss": anchor_out["depth_quantizer_loss"].item(),
                                 "loss/anchor_weighted_loss": combined_anchor_loss.item(),
-                                "loss/quantizer_weighted_loss": combined_quantizer_loss.item(),
-                                "loss/distill_weighted_loss": combined_distill_loss.item(),
-                                "loss/inline_behavior_kl": inline_behavior_kl_loss.item(),
-                                "loss/inline_behavior_kl_weighted": combined_inline_behavior_kl_loss.item(),
                                 "loss/total_loss": loss.item(),
-                                "loss/inline_student_post_anchor_ce": inline_student_region_ce.item(),
-                                "loss/inline_teacher_post_anchor_ce": inline_teacher_region_ce.item(),
-                                "loss/inline_usage_base_post_anchor_ce": inline_usage_student_region_ce.item(),
-                                "loss/inline_usage_ablated_post_anchor_ce": inline_usage_ablated_region_ce.item(),
-                                "loss/inline_usage_delta_ce": inline_usage_delta_ce.item(),
-                                "anchor/inline_teacher_gate": inline_teacher_gate.item(),
                                 "anchor/sam_active": anchor_out["sam_active"].item(),
-                                "anchor/depth_active": anchor_out["depth_active"].item(),
                                 # ── v80-era channels (global/local DINO field recon, object depth,
                                 #    gdepth gist, projptr pointer) — added 2026-09-12 ──
                                 "loss/gdino_field_recon": anchor_out.get("gist_dino_loss", text_ce_loss.new_zeros(())).item(),
@@ -3344,33 +1461,9 @@ class CoMTTrainer(Seq2SeqTrainer):
                                 "anchor/object_depth_active": anchor_out.get("object_depth_active", text_ce_loss.new_zeros(())).item(),
                                 **({"pointer/ref_accuracy": pointer_ref_correct / pointer_ref_n,
                                     "pointer/ref_n": pointer_ref_n} if pointer_ref_n else {}),
-                                # ── v54b 3-forward KL metrics ──
-                                "v54b/student_ce_blind": getattr(self, "_wandb_student_ce", 0.0),
-                                "v54b/teacher_ce_img_carrier": getattr(self, "_wandb_teacher_ce", 0.0),
-                                "v54b/cross_pass_kl": getattr(self, "_wandb_v54b_kl", 0.0),
-                                "v54b/kl_gate": getattr(self, "_wandb_v54b_gate", 0.0),
-                                "v54b/mu": getattr(self, "_wandb_mu", 0.0),
-                                "v54b/lambda": getattr(self, "_wandb_lambda", 0.0),
-                                "v54b/beta": getattr(self, "_wandb_v54b_beta", 0.0),
-                            }),
+                            },
                             step=step,
                         )
-                        optional_metric_keys = (
-                            "sam_quantizer_codebook_perplexity",
-                            "sam_quantizer_usage_fraction",
-                            "sam_quantizer_dead_code_fraction",
-                            "depth_quantizer_codebook_perplexity",
-                            "depth_quantizer_usage_fraction",
-                            "depth_quantizer_dead_code_fraction",
-                        )
-                        optional_metrics = {
-                            f"quantizer/{key}": anchor_out[key].item()
-                            for key in optional_metric_keys
-                            if key in anchor_out and torch.is_tensor(anchor_out[key])
-                            and float(anchor_out[key].item()) != 0.0
-                        }
-                        if optional_metrics:
-                            wandb.log(optional_metrics, step=step)
                         self._last_wandb_step = step
             except Exception:
                 pass

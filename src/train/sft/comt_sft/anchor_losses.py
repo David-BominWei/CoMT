@@ -120,22 +120,7 @@ def compute_sam_alignment_loss(
     }
 
 
-def compute_depth_alignment_loss(
-    student_feats: torch.Tensor,
-    teacher_feats: torch.Tensor,
-) -> torch.Tensor:
-    student_feats = student_feats.float()
-    teacher_feats = teacher_feats.float()
-    if student_feats.shape != teacher_feats.shape:
-        raise ValueError(
-            f"`student_feats` and `teacher_feats` must have the same shape, got "
-            f"{tuple(student_feats.shape)} and {tuple(teacher_feats.shape)}."
-        )
-    return F.mse_loss(student_feats, teacher_feats)
-
-
 __all__ = [
-    "compute_depth_alignment_loss",
     "compute_sam_alignment_loss",
     "dice_loss",
     "sigmoid_ce_loss",

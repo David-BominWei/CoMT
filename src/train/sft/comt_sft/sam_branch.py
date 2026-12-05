@@ -31,7 +31,6 @@ except Exception:  # pragma: no cover
 from .anchor_losses import compute_sam_alignment_loss
 from .dino_align import DinoAligner
 from .gdepth_da import LevelwiseDAAligner
-from .quantizer import build_quantizer
 
 _logger = logging.getLogger(__name__)
 
@@ -44,11 +43,7 @@ SAM_END_TOKEN = "<|sam_end|>"
 SAM_EMPTY_TOKEN = "<|sam_empty|>"
 SAM_PAD_TOKEN = "<|sam_pad|>"
 DEFAULT_IGNORE_INDEX = -100
-_QUANTIZER_STAT_MAP = {
-    "codebook_perplexity": "sam_quantizer_codebook_perplexity",
-    "usage_fraction": "sam_quantizer_usage_fraction",
-    "dead_code_fraction": "sam_quantizer_dead_code_fraction",
-}
+
 
 
 def _eq_pad(ids_tensor, pad_id):
@@ -168,19 +163,12 @@ def _coerce_mask_tensor(masks, *, device: torch.device) -> torch.Tensor:
 # SamBranch construction via set_mask_resolution() (constant thereafter -> DDP-safe). Default 256 (legacy).
 _MASK_RESOLUTION = 256
 
-# Dynamic-resolution: when set, precomputed `sam3_1per_mask` files are redirected to their high-res
-# re-objected version in this dir (if present); every other mask file falls back to its original path.
-_MASK_REDIRECT_DIR = None
-
 
 def set_mask_resolution(resolution: int) -> None:
     global _MASK_RESOLUTION
     _MASK_RESOLUTION = int(resolution)
 
 
-def set_mask_redirect_dir(path) -> None:
-    global _MASK_REDIRECT_DIR
-    _MASK_REDIRECT_DIR = str(path) if path else None
 
 
 def _normalize_gt_mask_tensor(masks, *, device: torch.device) -> torch.Tensor:
@@ -280,19 +268,6 @@ class SamBranch(nn.Module):
         bce_weight: float = 1.0,
         dice_weight: float = 1.0,
         precomputed_mask_cache_size: int = 512,
-        quantizer_mode: str = "none",
-        quantizer_bottleneck_dim: int | None = None,
-        quantizer_codebook_size: int = 128,
-        quantizer_commitment_weight: float = 0.25,
-        quantizer_codebook_weight: float = 1.0,
-        quantizer_entropy_weight: float = 0.0,
-        quantizer_warmup_forward_calls: int = 0,
-        quantizer_use_residual: bool = True,
-        quantizer_n_splits: int = 1,
-        enable_back_projection: bool = False,
-        direct_reinject: bool = False,
-        visual_token_id: int | None = None,
-        visual_token_append: bool = False,
         gdepth_tokens_per_level: int = 1,
         enable_object_depth: bool = False,
         object_depth_margin: float = 0.1,
@@ -305,7 +280,6 @@ class SamBranch(nn.Module):
         dino_queue_size: int = 4096,
         dino_center_ema: bool = True,
         dino_center_momentum: float = 0.99,
-        dino_use_dedicated_span: bool = False,
         dino_start_token_id: int | None = None,
         dino_end_token_id: int | None = None,
         dino_pad_token_id: int | None = None,
@@ -335,7 +309,6 @@ class SamBranch(nn.Module):
         gdepth_level_loss_weight: float = 1.0,
         v80_decoder_d_model: int = 256,
         v80_decoder_layers: int = 2,
-        v80_learn_queries: bool = False,
         v80_field_grid: int = 37,
         dino_field_loss_weight: float = 1.0,
         gdino_field_loss_weight: float = 1.0,
@@ -359,9 +332,6 @@ class SamBranch(nn.Module):
         # this root (None: of the path string as given)
         self.cache_key_root = os.path.abspath(cache_key_root) if cache_key_root else None
         self.dino_feature_dim = int(dino_feature_dim)
-        # Approach A: pool the object's DEDICATED <|dino_pad|> span (own latents, 1:1 after each
-        # SAM span) instead of reusing the SAM slot -> decouples semantics from the mask/depth slot.
-        self.dino_use_dedicated_span = bool(dino_use_dedicated_span)
         self.dino_start_token_id = None if dino_start_token_id is None else int(dino_start_token_id)
         self.dino_end_token_id = None if dino_end_token_id is None else int(dino_end_token_id)
         self.dino_pad_token_id = None if dino_pad_token_id is None else int(dino_pad_token_id)
@@ -496,20 +466,7 @@ class SamBranch(nn.Module):
         self.precomputed_mask_cache_size = max(0, int(precomputed_mask_cache_size))
         self._group_image_indices: dict = {}
         self._precomputed_mask_cache: OrderedDict[str, list[torch.Tensor]] = OrderedDict()
-        self.quantizer_mode = str(quantizer_mode).strip().lower()
-        self.enable_back_projection = bool(enable_back_projection)
-        self.direct_reinject = bool(direct_reinject)
-        self.visual_token_id = None if visual_token_id is None else int(visual_token_id)
-        self.visual_token_append = bool(visual_token_append)
-
-        # Non-residual VQ and split VQ route information purely through the codebook bottleneck,
-        # so the projector takes bottleneck_dim input instead of the full hidden state.
-        _vq_non_residual = (
-            self.quantizer_mode == "vq"
-            and quantizer_bottleneck_dim
-            and (not quantizer_use_residual or int(quantizer_n_splits) > 1)
-        )
-        projector_input_dim = int(quantizer_bottleneck_dim) if _vq_non_residual else self.hidden_size
+        projector_input_dim = self.hidden_size
 
         self.sam_projector = nn.Sequential(
             nn.Linear(projector_input_dim, projector_input_dim),
@@ -517,60 +474,6 @@ class SamBranch(nn.Module):
             nn.Linear(projector_input_dim, 256),
             nn.Dropout(0.0),
         )
-        self.sam_quantizer = build_quantizer(
-            mode=self.quantizer_mode,
-            input_dim=self.hidden_size,
-            bottleneck_dim=quantizer_bottleneck_dim,
-            codebook_size=quantizer_codebook_size,
-            commitment_weight=quantizer_commitment_weight,
-            codebook_weight=quantizer_codebook_weight,
-            entropy_weight=quantizer_entropy_weight,
-            warmup_forward_calls=quantizer_warmup_forward_calls,
-            use_residual=quantizer_use_residual,
-            n_splits=int(quantizer_n_splits),
-        )
-        # Back-projection MLP: maps slot_latent → replacement embedding for <|sam_pad|> positions.
-        # Trained by a second-pass CE loss; gradient is isolated from SAM losses via detach.
-        # When direct_reinject=True the last hidden state is used directly — no MLP needed.
-        if self.enable_back_projection and not self.direct_reinject:
-            self.sam_back_projector = nn.Sequential(
-                nn.Linear(self.hidden_size, self.hidden_size),
-                nn.SiLU(),
-                nn.Linear(self.hidden_size, self.hidden_size),
-            )
-        else:
-            self.sam_back_projector = None
-
-    def decode_quantized_from_code_indices(
-        self,
-        code_indices_per_span: list[torch.Tensor],
-    ) -> list[torch.Tensor]:
-        """Stage-2 inference: reconstruct quantized slot features from discrete code indices.
-
-        Each element of code_indices_per_span is a 1-D int tensor of length n_splits
-        (one index per sub-codebook). Returns a list of [1, bottleneck_dim] float tensors
-        that can be passed directly into self.sam_projector to obtain SAM prompt embeddings.
-
-        Only valid when self.sam_quantizer is a SplitVectorQuantizer (n_splits > 1).
-        """
-        from .quantizer import SplitVectorQuantizer
-        if not isinstance(self.sam_quantizer, SplitVectorQuantizer):
-            raise TypeError(
-                "decode_quantized_from_code_indices requires a SplitVectorQuantizer "
-                f"(sam_quantizer_num_splits > 1), got {type(self.sam_quantizer).__name__}."
-            )
-        vq: SplitVectorQuantizer = self.sam_quantizer
-        results: list[torch.Tensor] = []
-        with torch.no_grad():
-            for code_indices in code_indices_per_span:
-                # code_indices: [n_splits] int tensor
-                sub_vecs: list[torch.Tensor] = []
-                for k, idx in enumerate(code_indices.tolist()):
-                    cb_n = torch.nn.functional.normalize(vq.codebooks[k].weight, p=2, dim=-1)
-                    sub_vecs.append(cb_n[int(idx)])  # [sub_dim]
-                quantized = torch.stack(sub_vecs, dim=0).view(1, -1)  # [1, bottleneck_dim]
-                results.append(quantized)
-        return results
 
     def _ddp_safe_zero_loss(self, reference: torch.Tensor) -> torch.Tensor:
         loss = reference.new_zeros(())
@@ -578,24 +481,6 @@ class SamBranch(nn.Module):
             if parameter.requires_grad:
                 loss = loss + parameter.sum() * 0.0
         return loss
-
-    def _zero_quantizer_stats(self, reference: torch.Tensor) -> dict[str, torch.Tensor]:
-        zero = reference.new_zeros(())
-        return {value: zero.clone() for value in _QUANTIZER_STAT_MAP.values()}
-
-    def _prefix_quantizer_stats(
-        self,
-        stats: dict[str, torch.Tensor] | None,
-        *,
-        reference: torch.Tensor,
-    ) -> dict[str, torch.Tensor]:
-        prefixed = self._zero_quantizer_stats(reference)
-        if stats is None:
-            return prefixed
-        for source_key, target_key in _QUANTIZER_STAT_MAP.items():
-            if source_key in stats:
-                prefixed[target_key] = stats[source_key]
-        return prefixed
 
     def _extract_contiguous_token_groups(
         self,
@@ -715,18 +600,6 @@ class SamBranch(nn.Module):
         prompt_indices = list(range(len(groups)))
         return groups, prompt_indices, len(prompt_indices)
 
-    def extract_sam_token_groups(
-        self,
-        input_ids_row: torch.Tensor,
-        hidden_states_row: torch.Tensor,
-        labels_row: torch.Tensor | None = None,
-    ) -> list[torch.Tensor]:
-        return self.extract_sam_token_groups_and_prompt_indices(
-            input_ids_row,
-            hidden_states_row,
-            labels_row,
-        )[0]
-
     def project_sam_token_group(self, group_hidden_states: torch.Tensor) -> torch.Tensor:
         if group_hidden_states.dim() != 2:
             raise ValueError(
@@ -778,43 +651,6 @@ class SamBranch(nn.Module):
     def build_sam_slot_latent(self, group_hidden_states: torch.Tensor) -> torch.Tensor:
         return self.pool_sam_token_group(group_hidden_states)
 
-    def export_sam_slot_latents(
-        self,
-        *,
-        input_ids: torch.Tensor,
-        hidden_states: torch.Tensor,
-        labels: torch.Tensor | None = None,
-    ) -> list[torch.Tensor]:
-        exported_latents: list[torch.Tensor] = []
-        for sample_idx in range(int(input_ids.size(0))):
-            sample_labels = labels[sample_idx] if labels is not None else None
-            sam_groups, _, _ = self.extract_sam_token_groups_and_prompt_indices(
-                input_ids[sample_idx],
-                hidden_states[sample_idx],
-                sample_labels,
-            )
-            if len(sam_groups) == 0:
-                exported_latents.append(hidden_states.new_zeros((0, self.hidden_size)))
-                continue
-            slot_latents = [self.build_sam_slot_latent(group_hidden_states).squeeze(0) for group_hidden_states in sam_groups]
-            exported_latents.append(torch.stack(slot_latents, dim=0))
-        return exported_latents
-
-    def adapt_sam_slot_latent(
-        self,
-        slot_latent: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
-        if slot_latent.numel() == 0:
-            zero = slot_latent.new_zeros(())
-            return slot_latent, zero.clone(), self._zero_quantizer_stats(zero)
-
-        quantizer_output = self.sam_quantizer(slot_latent)
-        return (
-            quantizer_output.latents,
-            quantizer_output.quantizer_loss,
-            self._prefix_quantizer_stats(quantizer_output.stats, reference=slot_latent),
-        )
-
     def project_sam_slot(self, slot_latent: torch.Tensor) -> torch.Tensor:
         if slot_latent.dim() == 2 and int(slot_latent.size(0)) != 1:
             slot_latent = self.build_sam_slot_latent(slot_latent)
@@ -847,12 +683,6 @@ class SamBranch(nn.Module):
         mask_file = self._normalize_precomputed_mask_file_entry(mask_file)
         if mask_file is None:
             return None
-
-        # Dynamic-resolution redirect: use the high-res re-objected mask if one exists for this file.
-        if _MASK_REDIRECT_DIR is not None and "sam3_1per_mask" in mask_file:
-            candidate = os.path.join(_MASK_REDIRECT_DIR, os.path.basename(mask_file))
-            if os.path.exists(candidate):
-                mask_file = candidate
 
         cached = self._precomputed_mask_cache.get(mask_file)
         if cached is not None:
@@ -1038,167 +868,6 @@ class SamBranch(nn.Module):
             f"raw_groups={len(precomputed_groups)}, total_prompts={int(total_prompt_count)}, "
             f"active_prompt_indices={list(map(int, active_prompt_indices))}."
         )
-
-    def _find_sam_pad_positions_per_span(
-        self,
-        input_ids_row: torch.Tensor,
-        labels_row: torch.Tensor | None = None,
-    ) -> list[torch.Tensor]:
-        """Return the <|sam_pad|> position tensors for each active span.
-
-        Mirrors the span-extraction logic in `_extract_token_groups_and_prompt_indices_from_anchor_spans`
-        exactly, so the returned positions correspond 1-to-1 with the groups returned by
-        `extract_sam_token_groups`.
-        """
-        valid_pos_mask_row = None
-        if labels_row is not None and self.use_response_only:
-            valid_pos_mask_row = labels_row.ne(self.ignore_index)
-
-        if self.sam_start_token_id is None or self.sam_end_token_id is None:
-            # Contiguous-group fallback: re-build groups from contiguous runs of sam_token_id.
-            token_positions = torch.nonzero(input_ids_row == self.sam_token_id, as_tuple=False).flatten()
-            if valid_pos_mask_row is not None and token_positions.numel() > 0:
-                token_positions = token_positions[valid_pos_mask_row.index_select(0, token_positions)]
-            if token_positions.numel() == 0:
-                return []
-            groups_pos: list[torch.Tensor] = []
-            start = 0
-            for idx in range(1, token_positions.numel()):
-                if int(token_positions[idx].item()) != int(token_positions[idx - 1].item()) + 1:
-                    groups_pos.append(token_positions[start:idx])
-                    start = idx
-            groups_pos.append(token_positions[start:])
-            return groups_pos
-
-        seq_len = int(input_ids_row.size(0))
-        groups_pos: list[torch.Tensor] = []
-        pos = 0
-        while pos < seq_len:
-            if int(input_ids_row[pos].item()) != self.sam_start_token_id:
-                pos += 1
-                continue
-            # A span closed by <|sam_empty|> has no <|sam_end|>. Scanning for <|sam_end|> alone
-            # runs off the end of the sequence and breaks out of the whole loop, dropping that
-            # span AND every span after it -- silently, with no error and no supervision.
-            end_pos = pos + 1
-            while end_pos < seq_len:
-                tid = int(input_ids_row[end_pos].item())
-                if tid == self.sam_end_token_id: break
-                if self.sam_empty_token_id is not None and tid == self.sam_empty_token_id: break
-                end_pos += 1
-            if end_pos >= seq_len:
-                break
-            is_empty_span = (self.sam_empty_token_id is not None
-                             and int(input_ids_row[end_pos].item()) == self.sam_empty_token_id)
-
-            span_valid = True
-            if valid_pos_mask_row is not None:
-                span_valid = bool(valid_pos_mask_row[pos].item()) or bool(valid_pos_mask_row[end_pos].item())
-                if not span_valid and end_pos > pos + 1:
-                    span_valid = bool(valid_pos_mask_row[pos + 1 : end_pos].any().item())
-                if not span_valid and pos > 0:
-                    span_valid = bool(valid_pos_mask_row[pos - 1].item())
-
-            if span_valid:
-                span_ids = input_ids_row[pos + 1 : end_pos]
-                local_sam = torch.nonzero(span_ids == self.sam_token_id, as_tuple=False).flatten()
-                if local_sam.numel() > 0:
-                    sam_positions = local_sam + (pos + 1)
-                    # Match original: do NOT filter positions by valid_pos_mask here.
-                    # Empty spans are skipped so this list stays 1:1 with extract_sam_token_groups,
-                    # which the back-projection path asserts on.
-                    if sam_positions.numel() > 0 and not is_empty_span:
-                        groups_pos.append(sam_positions)
-
-            pos = end_pos + 1
-
-        return groups_pos
-
-    def _find_visual_token_positions_per_span(
-        self,
-        input_ids_row: torch.Tensor,
-        pad_positions_list: list[torch.Tensor],
-    ) -> list[torch.Tensor | None]:
-        """Return per-span <|visual_token|> position tensors immediately after each <|sam_end|>.
-
-        For a span with N pad positions [p0, ..., p_{N-1}], the visual tokens are expected at
-        [p_{N-1}+2, ..., p_{N-1}+1+N] (skipping <|sam_end|> at p_{N-1}+1).
-        Returns None for a span if the expected positions don't contain visual_token_id.
-        """
-        if self.visual_token_id is None:
-            return [None] * len(pad_positions_list)
-        seq_len = int(input_ids_row.size(0))
-        result: list[torch.Tensor | None] = []
-        for pad_positions in pad_positions_list:
-            if pad_positions.numel() == 0:
-                result.append(None)
-                continue
-            N = int(pad_positions.numel())
-            last_pad = int(pad_positions[-1].item())
-            vt_start = last_pad + 2  # last_pad+1 is <|sam_end|>; visual tokens start here
-            vt_end = vt_start + N
-            if vt_end > seq_len:
-                result.append(None)
-                continue
-            vt_ids = input_ids_row[vt_start:vt_end]
-            if not bool((vt_ids == self.visual_token_id).all().item()):
-                result.append(None)
-                continue
-            result.append(torch.arange(vt_start, vt_end, dtype=torch.long))
-        return result
-
-    def extract_sam_back_projections(
-        self,
-        input_ids: torch.Tensor,
-        hidden_states: torch.Tensor,
-        labels: torch.Tensor | None = None,
-    ) -> list[list[tuple[torch.Tensor, torch.Tensor]]]:
-        """For each sample return a list of (injection_positions [N], back_proj [N, H]) per span.
-
-        When visual_token_append=True the injection targets are the <|visual_token|> positions
-        immediately after each <|sam_end|>; otherwise they are the <|sam_pad|> positions themselves.
-        Returns an empty per-sample list when `enable_back_projection` is False.
-        """
-        if not self.enable_back_projection:
-            return [[] for _ in range(int(input_ids.size(0)))]
-
-        result: list[list[tuple[torch.Tensor, torch.Tensor]]] = []
-        for sample_idx in range(int(input_ids.size(0))):
-            sample_labels = labels[sample_idx] if labels is not None else None
-            pad_positions_list = self._find_sam_pad_positions_per_span(
-                input_ids[sample_idx], sample_labels
-            )
-
-            if self.visual_token_append:
-                vt_positions_list = self._find_visual_token_positions_per_span(
-                    input_ids[sample_idx], pad_positions_list
-                )
-            else:
-                vt_positions_list = [None] * len(pad_positions_list)
-
-            sample_result: list[tuple[torch.Tensor, torch.Tensor]] = []
-
-            if self.direct_reinject:
-                # Hidden state at each pad position is injected into the corresponding target.
-                for pad_positions, vt_positions in zip(pad_positions_list, vt_positions_list, strict=True):
-                    back_proj = hidden_states[sample_idx][pad_positions].detach().float()  # [N, H]
-                    injection_positions = vt_positions if (self.visual_token_append and vt_positions is not None) else pad_positions
-                    sample_result.append((injection_positions, back_proj))
-            else:
-                sam_groups = self.extract_sam_token_groups(
-                    input_ids[sample_idx], hidden_states[sample_idx], sample_labels
-                )
-                if len(pad_positions_list) != len(sam_groups):
-                    result.append([])
-                    continue
-                for pad_positions, vt_positions, group_hs in zip(pad_positions_list, vt_positions_list, sam_groups, strict=True):
-                    slot_latent = self.build_sam_slot_latent(group_hs)  # [1, H]
-                    back_proj = self.sam_back_projector(slot_latent.detach().float())  # [1, H]
-                    injection_positions = vt_positions if (self.visual_token_append and vt_positions is not None) else pad_positions
-                    sample_result.append((injection_positions, back_proj))
-
-            result.append(sample_result)
-        return result
 
     def _load_object_depths(self, masks_file) -> list[float] | None:
         """Load precomputed per-object rank-normalized depths (object_depths[N]) for a sample,
@@ -1431,27 +1100,10 @@ class SamBranch(nn.Module):
         dev = hidden_states_row.device
         zero = hidden_states_row.new_zeros(())
         fld = self._load_dino_field(image_path)
-        if os.environ.get("COMT_V80_DEBUG") and getattr(self, "_v80_dbg", 0) < 10:
-            self._v80_dbg = getattr(self, "_v80_dbg", 0) + 1
-            _gp = self.gdino_ids[1] if self.gdino_ids else None
-            _n = int(_eq_pad(input_ids_row, _gp).sum()) if _gp is not None else -1
-            print(f"[v80-dbg] imgp={str(image_path)[-40:]} field={'OK' if fld is not None else 'NONE'} gdino_pads={_n}", flush=True)
         if fld is None or self.gdino_field_decoder is None:
             return zero, zero, zero
         gh, gw, D = fld.shape
-        _tmode = os.environ.get("COMT_V80_TARGET")
-        if _tmode == "pool4x4":
-            # coarsen the target field to a 4x4-pooled-then-upsampled version (production-aid test)
-            _y = fld.to(dev).permute(2, 0, 1).unsqueeze(0)            # [1,D,gh,gw]
-            _s = torch.nn.functional.adaptive_avg_pool2d(_y, (4, 4))
-            _u = torch.nn.functional.interpolate(_s, size=(gh, gw), mode="nearest")
-            target = _u.squeeze(0).permute(1, 2, 0).reshape(gh * gw, D).unsqueeze(0)  # [1,P,D]
-        else:
-            target = fld.reshape(gh * gw, D).to(dev).unsqueeze(0)      # [1,P,D]
-        # SPATIAL-RESIDUAL loss: mean-center the field per image so 'predict the global mean at every
-        # patch' (the cos~0.5 shortcut / per-sample-constant baseline) is no longer a valid solution.
-        if os.environ.get("COMT_V80_SPATIAL_RESIDUAL"):
-            target = target - target.mean(dim=1, keepdim=True)
+        target = fld.reshape(gh * gw, D).to(dev).unsqueeze(0)      # [1,P,D]
         gdino_loss = zero
         active = zero
         # gdino-slot extraction. Default: the <|gdino_pad|> id (4 identical carriers). DISTINCT mode:
@@ -1478,100 +1130,51 @@ class SamBranch(nn.Module):
                 if int(gpos.numel()) >= _lo + 4:
                     Z = hidden_states_row.index_select(0, gpos[_lo:_lo + 4]).to(dev).unsqueeze(0)  # [1,4,H]
         if Z is not None:
-            _dd = os.environ.get("COMT_V80_DUMP")
-            if _dd:
-                os.makedirs(_dd, exist_ok=True)
-                _k = self._cache_key(image_path)
-                _fp = os.path.join(_dd, _k + ".pt")
-                if not os.path.exists(_fp):
-                    torch.save({"Z": Z.detach().float().cpu(), "Y": target.detach().float().cpu(),
-                                "gh": int(gh), "gw": int(gw), "img": str(image_path)}, _fp)
-                    print(f"[v80-dump] wrote {_fp} Z{tuple(Z.shape)} Y{tuple(target.shape)}", flush=True)
             active = hidden_states_row.new_ones(())
-            if True:
-                # Decomposed objective. target = global mean mu + spatial residual R.
-                #   L = lam_g*(1-cos(mu_hat,mu)) + lam_r*(Huber(R*_hat,R*) + 0.25*(1-cos(R*_hat,R*)))
-                #       + lam_p*InfoNCE_positional   ; R* = per-feature-std-standardized residual (stopgrad).
-                # ALWAYS ON when v80_field_recon (this fn only runs then). The Z_dec unit-RMS stabilization
-                # (below) is MANDATORY for real runs -- the old raw-Z path ran the residual stream to ~1e6.
-                # COMT_V80_LOSSMODE overrides the loss rung (Exp6): rawcos | gc_rc | gc_rc_huber |
-                # gc_rc_huber_pos | full. Real-run DEFAULT = gc_rc (best residcos 0.67, globalcos~1.0, simplest).
-                import torch.nn.functional as _F
-                mode = os.environ.get("COMT_V80_LOSSMODE") or getattr(self, "v80_loss_mode", None) or "gc_rc"
-                lam_g, lam_r, lam_p, alpha = 0.5, 1.0, 0.1, 0.25
-                # STABILITY: direction-only slot hiddens to the decoder (unit-RMS) -> loss invariant to
-                # hidden magnitude, killing the norm-inflation runaway. Raw Z kept for slot diagnostics.
-                Z_dec = Z / (Z.norm(dim=-1, keepdim=True) + 1e-6) * (Z.size(-1) ** 0.5)
-                pred = self.gdino_field_decoder.decoder(Z_dec)       # [1,P,D]
-                Y = target                                            # [1,P,D] raw field
-                mu = Y.mean(dim=1, keepdim=True); R = Y - mu          # global + residual (raw)
-                p_mu = pred.mean(dim=1, keepdim=True); p_R = pred - p_mu
-                global_cos = _F.cosine_similarity(p_mu, mu, dim=-1).mean()
-                # per-feature std (stopgrad, clamped away from near-zero-variance dims)
-                sig = (R.pow(2).mean(dim=1, keepdim=True) + 1e-6).sqrt().detach()   # [1,1,D]
-                sig = sig.clamp_min(0.05 * float(sig.mean()))
-                if mode == "full":
-                    Rs, pRs = R / sig, p_R / sig
-                else:
-                    Rs, pRs = R, p_R
-                if mode == "rawcos":
-                    gdino_loss = 1.0 - _F.cosine_similarity(pred, Y, dim=-1).mean()
-                else:
-                    res_cos = _F.cosine_similarity(pRs, Rs, dim=-1).mean()
-                    if mode == "gc_rc":
-                        L_res = 1.0 - res_cos
-                    else:
-                        L_res = _F.smooth_l1_loss(pRs, Rs, beta=1.0) + alpha * (1.0 - res_cos)
-                    L = lam_g * (1.0 - global_cos) + lam_r * L_res
-                    if mode in ("gc_rc_huber_pos", "full"):
-                        rh = _F.normalize(pRs[0], dim=-1); rt = _F.normalize(Rs[0], dim=-1)   # [P,D]
-                        Pn = rh.size(0); K = 32; tau = 0.1
-                        pos = (rh * rt).sum(-1, keepdim=True)                          # [P,1]
-                        nidx = torch.randint(0, Pn, (Pn, K), device=rh.device)
-                        neg = torch.einsum('pd,pkd->pk', rh, rt[nidx])                 # [P,K]
-                        logits = torch.cat([pos, neg], dim=1) / tau
-                        L_pos = _F.cross_entropy(logits, torch.zeros(Pn, dtype=torch.long, device=rh.device))
-                        L = L + lam_p * L_pos
-                    gdino_loss = L
-                # ---- TRACKING (no_grad): consistent RAW metrics across modes + slot geometry ----
-                if os.environ.get("COMT_V80_LOG_SHUFFLE"):
-                    with torch.no_grad():
-                        full_cos = _F.cosine_similarity(pred, Y, dim=-1).mean()
-                        rcos = _F.cosine_similarity(p_R, R, dim=-1).mean()            # PRIMARY: raw residual cosine
-                        perm = torch.randperm(R.size(1), device=R.device)
-                        shuf = _F.cosine_similarity(p_R, R.index_select(1, perm), dim=-1).mean()
-                        h = Z[0]; hb = h.mean(0, keepdim=True); hc = h - hb           # [4,H] centered slots
-                        rn = hc.norm(dim=1); residratio = float(rn.mean() / (hb.norm() + 1e-6))
-                        hn = h / (h.norm(dim=1, keepdim=True) + 1e-6)
-                        cc = hn @ hn.t(); off = cc[~torch.eye(4, dtype=torch.bool, device=cc.device)]
-                        sv = torch.linalg.svdvals(hc); e = sv.pow(2) / sv.pow(2).sum().clamp_min(1e-9)
-                        eff = float(torch.exp(-(e * (e + 1e-12).log()).sum()))       # participation ratio
-                        line = (f"[v80-decomp] mode={mode} fullcos={float(full_cos):.4f} residcos={float(rcos):.4f} "
-                                f"shufgap={float(rcos - shuf):.4f} globalcos={float(global_cos):.4f} "
-                                f"slotcos={float(off.mean()):.4f} residratio={residratio:.4f} effrank={eff:.3f} "
-                                f"sharednorm={float(hb.norm()):.1f}")
-                        if os.environ.get("COMT_V80_SLOTABLATE"):
-                            def _rc(Zin):
-                                Zn = Zin / (Zin.norm(dim=-1, keepdim=True) + 1e-6) * (Zin.size(-1) ** 0.5)
-                                pr = self.gdino_field_decoder.decoder(Zn); prR = pr - pr.mean(dim=1, keepdim=True)
-                                rc = _F.cosine_similarity(prR, R, dim=-1).mean()
-                                sg = rc - _F.cosine_similarity(prR, R.index_select(1, perm), dim=-1).mean()
-                                return float(rc), float(sg)
-                            z1r = Z[:, :1, :].expand(-1, 4, -1).contiguous()
-                            z1o = torch.zeros_like(Z); z1o[:, 0, :] = Z[:, 0, :]
-                            r4, g4 = _rc(Z); rr, gr = _rc(z1r); ro, go = _rc(z1o)
-                            line += f" ab4={r4:.3f}/{g4:.3f} ab1rep={rr:.3f}/{gr:.3f} ab1only={ro:.3f}/{go:.3f}"
-                        print(line, flush=True)
+            # Decomposed objective. target = global mean mu + spatial residual R.
+            #   L = lam_g*(1-cos(mu_hat,mu)) + lam_r*(Huber(R*_hat,R*) + 0.25*(1-cos(R*_hat,R*)))
+            #       + lam_p*InfoNCE_positional   ; R* = per-feature-std-standardized residual (stopgrad).
+            # ALWAYS ON when v80_field_recon (this fn only runs then). The Z_dec unit-RMS stabilization
+            # (below) is MANDATORY for real runs -- the old raw-Z path ran the residual stream to ~1e6.
+            # v80_loss_mode selects the terms: rawcos | gc_rc | gc_rc_huber | gc_rc_huber_pos | full.
+            # The released config uses gc_rc.
+            import torch.nn.functional as _F
+            mode = getattr(self, "v80_loss_mode", None) or "gc_rc"
+            lam_g, lam_r, lam_p, alpha = 0.5, 1.0, 0.1, 0.25
+            # STABILITY: direction-only slot hiddens to the decoder (unit-RMS) -> loss invariant to
+            # hidden magnitude, killing the norm-inflation runaway. Raw Z kept for slot diagnostics.
+            Z_dec = Z / (Z.norm(dim=-1, keepdim=True) + 1e-6) * (Z.size(-1) ** 0.5)
+            pred = self.gdino_field_decoder.decoder(Z_dec)       # [1,P,D]
+            Y = target                                            # [1,P,D] raw field
+            mu = Y.mean(dim=1, keepdim=True); R = Y - mu          # global + residual (raw)
+            p_mu = pred.mean(dim=1, keepdim=True); p_R = pred - p_mu
+            global_cos = _F.cosine_similarity(p_mu, mu, dim=-1).mean()
+            # per-feature std (stopgrad, clamped away from near-zero-variance dims)
+            sig = (R.pow(2).mean(dim=1, keepdim=True) + 1e-6).sqrt().detach()   # [1,1,D]
+            sig = sig.clamp_min(0.05 * float(sig.mean()))
+            if mode == "full":
+                Rs, pRs = R / sig, p_R / sig
             else:
-                gdino_loss = self.gdino_field_decoder(Z, target)
-                # SPATIAL-SHUFFLE SENSITIVITY: recon loss vs a position-permuted target (no_grad). At
-                # convergence, shuf>>real => the tokens encode real per-patch spatial layout; shuf~=real
-                # => only a spatially-uniform (global-direction) prediction was learned.
-                if os.environ.get("COMT_V80_LOG_SHUFFLE"):
-                    with torch.no_grad():
-                        perm = torch.randperm(target.size(1), device=target.device)
-                        shuf = self.gdino_field_decoder(Z, target.index_select(1, perm))
-                    print(f"[v80-shuf] real={float(gdino_loss):.4f} shuf={float(shuf):.4f}", flush=True)
+                Rs, pRs = R, p_R
+            if mode == "rawcos":
+                gdino_loss = 1.0 - _F.cosine_similarity(pred, Y, dim=-1).mean()
+            else:
+                res_cos = _F.cosine_similarity(pRs, Rs, dim=-1).mean()
+                if mode == "gc_rc":
+                    L_res = 1.0 - res_cos
+                else:
+                    L_res = _F.smooth_l1_loss(pRs, Rs, beta=1.0) + alpha * (1.0 - res_cos)
+                L = lam_g * (1.0 - global_cos) + lam_r * L_res
+                if mode in ("gc_rc_huber_pos", "full"):
+                    rh = _F.normalize(pRs[0], dim=-1); rt = _F.normalize(Rs[0], dim=-1)   # [P,D]
+                    Pn = rh.size(0); K = 32; tau = 0.1
+                    pos = (rh * rt).sum(-1, keepdim=True)                          # [P,1]
+                    nidx = torch.randint(0, Pn, (Pn, K), device=rh.device)
+                    neg = torch.einsum('pd,pkd->pk', rh, rt[nidx])                 # [P,K]
+                    logits = torch.cat([pos, neg], dim=1) / tau
+                    L_pos = _F.cross_entropy(logits, torch.zeros(Pn, dtype=torch.long, device=rh.device))
+                    L = L + lam_p * L_pos
+                gdino_loss = L
         # ---- Δ2: per-object DINO masked-field reconstruction (shared field, mask-selected patches) ----
         dino_loss = zero
         if with_object_dino and getattr(self, "v80_dino_field_recon", False) and self.dino_field_decoder is not None:
@@ -1587,35 +1190,6 @@ class SamBranch(nn.Module):
                     losses_k.append(self._v80_masked_field_recon(pads[k].unsqueeze(0), Yflat, w))
                 if losses_k:
                     dino_loss = torch.stack(losses_k).mean()
-                    if os.environ.get("COMT_V80_DEBUG") and getattr(self, "_v80_dbg2", 0) < 6:
-                        self._v80_dbg2 = getattr(self, "_v80_dbg2", 0) + 1
-                        print(f"[v80-dino] objects={len(losses_k)} dino_masked_loss={float(dino_loss):.4f}", flush=True)
-            # MEMTEST dump: save this sample's TRAINED tokens + field + masks for the real/foreign/constant
-            # token-dependence analysis (COMT_V80_MEMDUMP=<dir>). One file per image (skip if exists).
-            _md = os.environ.get("COMT_V80_MEMDUMP")
-            if _md and grids is not None and len(pads) == int(grids.shape[0]) and len(pads) > 0:
-                os.makedirs(_md, exist_ok=True)
-                _fp = os.path.join(_md, self._cache_key(image_path) + ".pt")
-                if not os.path.exists(_fp) and 'Z' in dir() and Z is not None:
-                    # Also dump the decoder weights ONCE. Without them the dumped tokens live in
-                    # model-hidden space (H=2560) while the field is DINOv2 space (D=1024), so any
-                    # real/foreign/constant comparison done outside has to invent a mapping --
-                    # truncating H to D gives numbers that measure nothing.
-                    _dec_fp = os.path.join(_md, "_decoder.pt")
-                    if not os.path.exists(_dec_fp):
-                        try:
-                            torch.save({"state_dict": {k: v.detach().float().cpu() for k, v in
-                                                       self.dino_field_decoder.state_dict().items()}},
-                                       _dec_fp)
-                            print(f"[v80-memdump] wrote _decoder.pt", flush=True)
-                        except Exception as _e:
-                            print(f"[v80-memdump] decoder dump failed: {_e}", flush=True)
-                    torch.save({"gdino_Z": Z.detach().float().cpu(),                 # [1,4,H]
-                                "dino_pads": [p.detach().float().cpu() for p in pads],  # list [4,H]
-                                "field": Yflat.detach().float().cpu(),                # [P,D]
-                                "masks": grids.detach().float().cpu(),                # [Nm,gh,gw]
-                                "img": str(image_path)}, _fp)
-                    print(f"[v80-memdump] wrote {os.path.basename(_fp)} objs={len(pads)}", flush=True)
         return dino_loss, gdino_loss, active
 
     def _extract_gist_pads(self, input_ids_row, hidden_row, labels_row, ids):
@@ -1751,18 +1325,6 @@ class SamBranch(nn.Module):
         EVERY sample -- gist supervision is independent of whether the sample has SAM masks."""
         # ---- gdino: InfoNCE (unchanged) ----
         if self.enable_gist_head and self.gdino_aligner is not None and len(gist_ds) > 0:
-            if os.environ.get("COMT_DUMP_GDINO"):
-                import numpy as _np
-                _dp = os.environ["COMT_DUMP_GDINO"]
-                _ex = []
-                if os.path.exists(_dp):
-                    try: _ex = list(_np.load(_dp, allow_pickle=True)["items"])
-                    except Exception: _ex = []
-                for _si, _ti in zip(list(gist_ds), list(gist_dt)):
-                    if len(_ex) >= 8: break
-                    _ex.append({"stud": _si.detach().float().cpu().numpy(),
-                                "teach": torch.as_tensor(_ti).detach().float().cpu().numpy()})
-                _np.savez(_dp, items=_np.array(_ex, dtype=object))
             gl = self.gdino_aligner.align(gist_ds, gist_dt)
             losses["gist_dino_loss"] = gl if gl is not None else self._ddp_safe_zero_loss(zero)
             losses["gist_dino_active"] = zero + float(len(gist_ds))
@@ -1810,19 +1372,6 @@ class SamBranch(nn.Module):
                 losses["gist_depth_active"] = zero + float(local_B)
                 losses["gist_depth_neg"] = zero + float(sum(info["neg_per_level"]) / max(1, len(info["neg_per_level"])))
                 losses["gist_depth_falseneg"] = zero + float(sum(info["false_neg_per_level"]))
-                if local_B > 0 and os.environ.get("COMT_DUMP_GDA"):
-                    import numpy as _np
-                    _dp = os.environ["COMT_DUMP_GDA"]; _ex = []
-                    if os.path.exists(_dp):
-                        try: _ex = list(_np.load(_dp, allow_pickle=True)["items"])
-                        except Exception: _ex = []
-                    for _b in range(local_B):
-                        if len(_ex) >= 64: break
-                        _ex.append({"pred": pred[_b].detach().float().cpu().numpy(),
-                                    "tgt": tgt[_b].detach().float().cpu().numpy(),
-                                    "id": int(ids[_b].item()),
-                                    "neg": info["neg_per_level"], "fneg": info["false_neg_per_level"]})
-                    _np.savez(_dp, items=_np.array(_ex, dtype=object))
             else:
                 _dummy = sum(p.sum() for p in self.gdepth_head.parameters()) * 0.0
                 losses["gist_depth_loss"] = self._ddp_safe_zero_loss(zero) + _dummy
@@ -1833,18 +1382,6 @@ class SamBranch(nn.Module):
                 terms = []
                 for _pads, _map in zip(gist_recon_pads, gist_recon_maps):
                     _pred = self.gdepth_recon_head(_pads)                       # [32,32]
-                    # DEBUG DUMP (env-gated): save predicted vs GT depth map from the REAL forward
-                    if os.environ.get("COMT_DUMP_GDEPTH"):
-                        import numpy as _np
-                        _dp = os.environ["COMT_DUMP_GDEPTH"]
-                        _existing = []
-                        if os.path.exists(_dp):
-                            try: _existing = list(_np.load(_dp, allow_pickle=True)["items"])
-                            except Exception: _existing = []
-                        if len(_existing) < 8:
-                            _existing.append({"pred": _pred.detach().float().cpu().numpy(),
-                                              "gt": _np.asarray(_map.detach().float().cpu().numpy())})
-                            _np.savez(_dp, items=_np.array(_existing, dtype=object))
                     _l, _ = gdepth_reconstruction_loss(
                         _pred, _map,
                         rec_w=self.gdepth_rec_weight, grad_w=self.gdepth_grad_weight, rank_w=self.gdepth_rank_weight,
@@ -1889,22 +1426,6 @@ class SamBranch(nn.Module):
                 else:
                     losses["gist_depth_loss"] = _lvl
                 losses["gist_depth_active"] = zero + float(len(terms))
-                if os.environ.get("COMT_DUMP_GDLVL"):
-                    import numpy as _np
-                    _dp = os.environ["COMT_DUMP_GDLVL"]; _ex = []
-                    if os.path.exists(_dp):
-                        try: _ex = list(_np.load(_dp, allow_pickle=True)["items"])
-                        except Exception: _ex = []
-                    if len(_ex) < 16:
-                        with torch.no_grad():
-                            _pr = self.gdepth_level_head.dense(gist_lvl_pads[0],
-                                                               [gist_lvl_fields[0][j] for j in range(4)])
-                            _rp = self.gdepth_level_head.report(gist_lvl_pads[0],
-                                                                [gist_lvl_fields[0][j] for j in range(4)],
-                                                                gist_lvl_maps[0])
-                        _ex.append({"pred": _pr.float().cpu().numpy(),
-                                    "gt": gist_lvl_maps[0].float().cpu().numpy(), "report": _rp})
-                        _np.savez(_dp, items=_np.array(_ex, dtype=object))
             else:
                 _dummy = sum(p.sum() for p in self.gdepth_level_head.parameters()) * 0.0
                 if self._gdepth_use_da and "gist_depth_loss" in losses:
@@ -1921,53 +1442,6 @@ class SamBranch(nn.Module):
             losses["gist_depth_loss"] = self._ddp_safe_zero_loss(zero)
             losses["gist_depth_active"] = zero.clone()
         return losses
-
-    def _extract_dino_slot_latents(
-        self,
-        input_ids_row: torch.Tensor,
-        hidden_states_row: torch.Tensor,
-        labels_row: torch.Tensor | None,
-    ) -> list[torch.Tensor]:
-        """Pool each dedicated <|dino_start|>..<|dino_end|> span's pad hidden states -> [1, H] slot.
-
-        Mirrors the SAM span scan (same response-only validity rules) so the k-th DINO slot
-        corresponds to the k-th active SAM group (dataset emits DINO spans 1:1 after SAM spans).
-        """
-        if self.dino_start_token_id is None or self.dino_end_token_id is None or self.dino_pad_token_id is None:
-            return []
-        valid_pos_mask_row = None
-        if labels_row is not None and self.use_response_only:
-            valid_pos_mask_row = labels_row.ne(self.ignore_index)
-
-        seq_len = int(input_ids_row.size(0))
-        slots: list[torch.Tensor] = []
-        pos = 0
-        while pos < seq_len:
-            if int(input_ids_row[pos].item()) != self.dino_start_token_id:
-                pos += 1
-                continue
-            end_pos = pos + 1
-            while end_pos < seq_len and int(input_ids_row[end_pos].item()) != self.dino_end_token_id:
-                end_pos += 1
-            if end_pos >= seq_len:
-                break
-
-            span_valid = True
-            if valid_pos_mask_row is not None:
-                span_valid = bool(valid_pos_mask_row[pos].item()) or bool(valid_pos_mask_row[end_pos].item())
-                if not span_valid and end_pos > pos + 1:
-                    span_valid = bool(valid_pos_mask_row[pos + 1 : end_pos].any().item())
-                if not span_valid and pos > 0:
-                    span_valid = bool(valid_pos_mask_row[pos - 1].item())
-            if span_valid:
-                span_ids = input_ids_row[pos + 1 : end_pos]
-                local_pads = torch.nonzero(span_ids == self.dino_pad_token_id, as_tuple=False).flatten()
-                if local_pads.numel() > 0:
-                    pad_positions = local_pads + (pos + 1)
-                    slots.append(hidden_states_row.index_select(0, pad_positions).float().mean(dim=0, keepdim=True))
-            pos = end_pos + 1
-
-        return slots
 
     def _object_depth_ranking_loss(self, pred_depths: torch.Tensor, teacher: list[float]) -> torch.Tensor:
         """Within-image pairwise margin ranking: for every pair (i,j) with teacher_i < teacher_j
@@ -2000,11 +1474,6 @@ class SamBranch(nn.Module):
         pred_masks_list: list[torch.Tensor] = []
         gt_masks_list: list[torch.Tensor] = []
         sam_active = zero.clone()
-        sam_quantizer_loss = zero.clone()
-        sam_prompt_distill_loss = zero.clone()
-        sam_quantizer_stats = self._zero_quantizer_stats(zero)
-        quantizer_weight = 0.0
-        prompt_distill_weight = 0.0
         object_depth_loss = zero.clone()
         object_depth_weight = 0.0
         dino_student_per_image: list[torch.Tensor] = []
@@ -2141,7 +1610,6 @@ class SamBranch(nn.Module):
             # Per-object DINO: teacher features aligned to the active groups.
             sample_pred_dinos: list[torch.Tensor] = []
             sample_teacher_dinos = None
-            sample_dino_slots: list[torch.Tensor] | None = None
             if self.enable_dino_head and sam3_precomputed_masks_file is not None and sample_idx < len(sam3_precomputed_masks_file):
                 _tf = self._load_object_dinos(sam3_precomputed_masks_file[sample_idx])
                 if _tf is not None:
@@ -2149,15 +1617,6 @@ class SamBranch(nn.Module):
                         sample_teacher_dinos = _tf[[int(i) for i in precomputed_active_prompt_indices]]
                     elif _tf.shape[0] == len(sam_groups):
                         sample_teacher_dinos = _tf
-                if sample_teacher_dinos is not None and self.dino_use_dedicated_span:
-                    # Approach A: pool each object's dedicated <|dino_pad|> span. Spans are emitted
-                    # 1:1 after SAM spans; if truncation broke the pairing, skip DINO for the sample.
-                    sample_dino_slots = self._extract_dino_slot_latents(
-                        input_ids[sample_idx], hidden_states[sample_idx], sample_labels
-                    )
-                    if len(sample_dino_slots) != len(sam_groups):
-                        sample_teacher_dinos = None
-                        sample_dino_slots = None
             for group_idx, (group_hidden_states, text_prompt) in enumerate(zip(sam_groups, sample_prompts, strict=True)):
                 
                 if len(sample_images) == 1:
@@ -2186,25 +1645,11 @@ class SamBranch(nn.Module):
                         self.object_depth_head(slot_latent.to(self.object_depth_head.weight.dtype)).reshape(1)
                     )
                 if self.enable_dino_head and self.dino_head is not None and sample_teacher_dinos is not None:
-                    # predict this object's DINO descriptor (pre-adapt) so the gradient shapes the
-                    # LM hidden state that injection later carries. Source latent: the object's
-                    # dedicated DINO slot (Approach A) or the shared SAM slot (Approach B).
-                    _dino_src = sample_dino_slots[group_idx] if sample_dino_slots is not None else slot_latent
+                    # predict this object's DINO descriptor from the shared SAM slot latent
                     sample_pred_dinos.append(
-                        self.dino_head(_dino_src.to(self.dino_head.weight.dtype)).reshape(1, -1)
+                        self.dino_head(slot_latent.to(self.dino_head.weight.dtype)).reshape(1, -1)
                     )
-                pre_adapt_slot_latent = slot_latent.detach()
-                slot_latent, slot_quantizer_loss, slot_quantizer_stats = self.adapt_sam_slot_latent(slot_latent)
                 slot_prompt_embed = self.project_sam_slot(slot_latent)
-                # Distill in hidden space: gradient reaches adapter but not projector.
-                # Computing in projection space sends conflicting gradients to the projector
-                # (distill vs mask prediction), which causes MSE explosion and SAMDice to stall.
-                # Shape guard: non-residual VQ outputs bottleneck_dim, not hidden_size,
-                # so distill MSE is undefined. Zero it out when shapes differ.
-                if slot_latent.shape == pre_adapt_slot_latent.shape:
-                    slot_prompt_distill_loss = F.mse_loss(slot_latent, pre_adapt_slot_latent)
-                else:
-                    slot_prompt_distill_loss = slot_latent.new_zeros(())
                 pred_masks = decode_sam_slot(
                     image_state_cache[image_idx],
                     # One contiguous SAM group represents one ordered mask slot.
@@ -2241,23 +1686,6 @@ class SamBranch(nn.Module):
 
                 pred_masks_list.append(pred_masks)
                 gt_masks_list.append(gt_masks)
-                if os.environ.get("COMT_DUMP_SAM"):
-                    import numpy as _np
-                    _dp = os.environ["COMT_DUMP_SAM"]
-                    _ex = []
-                    if os.path.exists(_dp):
-                        try: _ex = list(_np.load(_dp, allow_pickle=True)["items"])
-                        except Exception: _ex = []
-                    if len(_ex) < 8:
-                        _ex.append({"pred": pred_masks.detach().float().sigmoid().cpu().numpy(),
-                                    "gt": gt_masks.detach().float().cpu().numpy()})
-                        _np.savez(_dp, items=_np.array(_ex, dtype=object))
-                sam_quantizer_loss = sam_quantizer_loss + slot_quantizer_loss
-                sam_prompt_distill_loss = sam_prompt_distill_loss + slot_prompt_distill_loss
-                for key in sam_quantizer_stats:
-                    sam_quantizer_stats[key] = sam_quantizer_stats[key] + slot_quantizer_stats[key]
-                quantizer_weight += 1.0
-                prompt_distill_weight += 1.0
 
             if self.enable_object_depth and sample_teacher_depths is not None and len(sample_pred_depths) >= 2:
                 if len(sample_pred_depths) != len(sample_teacher_depths):
@@ -2279,17 +1707,6 @@ class SamBranch(nn.Module):
                 teach = torch.as_tensor(sample_teacher_dinos, device=stud.device, dtype=torch.float32)  # [n, D]
                 dino_student_per_image.append(stud)
                 dino_teacher_per_image.append(teach)
-                if os.environ.get("COMT_DUMP_DINO"):
-                    import numpy as _np
-                    _dp = os.environ["COMT_DUMP_DINO"]
-                    _ex = []
-                    if os.path.exists(_dp):
-                        try: _ex = list(_np.load(_dp, allow_pickle=True)["items"])
-                        except Exception: _ex = []
-                    if len(_ex) < 8:
-                        _ex.append({"stud": stud.detach().float().cpu().numpy(),
-                                    "teach": teach.detach().float().cpu().numpy()})
-                        _np.savez(_dp, items=_np.array(_ex, dtype=object))
 
             sam_active = sam_active + 1.0
 
@@ -2299,8 +1716,6 @@ class SamBranch(nn.Module):
                 "sam_bce_loss": zero_loss.clone(),
                 "sam_dice_loss": zero_loss.clone(),
                 "sam_alignment_loss": zero_loss.clone(),
-                "sam_quantizer_loss": zero_loss.clone(),
-                "sam_prompt_distill_loss": zero_loss.clone(),
                 "sam_active": zero.clone(),
                 "object_depth_loss": zero_loss.clone(),
                 "object_depth_active": zero.clone(),
@@ -2311,7 +1726,6 @@ class SamBranch(nn.Module):
                 self.collect_empty_span_latents(input_ids, hidden_states, labels), zero)
             output["sam_empty_loss"] = _el
             output["sam_empty_active"] = _en
-            output.update(self._zero_quantizer_stats(zero_loss))
             # Global-gist supervision is independent of SAM masks: run it even with no masks so
             # gist-only (non-grounded) samples still supervise <gdino>/<gdepth>.
             self._apply_gist_losses(output, gist_ds, gist_dt, gist_ps, gist_pt, zero, gist_recon_pads, gist_recon_maps, gist_da_pads, gist_da_tgts, gist_da_ids,
@@ -2326,10 +1740,6 @@ class SamBranch(nn.Module):
             bce_weight=self.bce_weight,
             dice_weight=self.dice_weight,
         )
-        losses["sam_quantizer_loss"] = sam_quantizer_loss / max(1.0, quantizer_weight)
-        losses["sam_prompt_distill_loss"] = sam_prompt_distill_loss / max(1.0, prompt_distill_weight)
-        for key, value in sam_quantizer_stats.items():
-            losses[key] = value / max(1.0, quantizer_weight)
         losses["sam_active"] = sam_active
         # Empty spans never reach the decoder -- there is no mask to predict -- so their only
         # supervision is this pull toward the null latent.

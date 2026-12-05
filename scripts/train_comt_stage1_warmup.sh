@@ -51,7 +51,6 @@ if [ "${COMT_PURE:-0}" != 1 ]; then      # the pure ablation keeps the vocabular
 else
   unset COMT_ANCHOR_LR COMT_FORCE_NEWTOKEN_INIT COMT_BOTTLENECK_SCHEDULE COMT_BN_WARMUP_STEPS COMT_BN_START COMT_BN_PEAK COMT_BN_END COMT_BN_PEAKFRAC
 fi
-unset COMT_V70_NO_REINJECT               # the v96 run trains without the image-blind ablation forward
 export SAM3_CHECKPOINT_PATH=$COMT_TEACHERS_DIR/sam3/sam3.pt
 export COMT_TEACHERS_DIR
 export PYTORCH_ALLOC_CONF=expandable_segments:True TOKENIZERS_PARALLELISM=false

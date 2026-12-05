@@ -63,27 +63,13 @@ class AnchorSupervisor(nn.Module):
         self,
         *,
         sam_branch: nn.Module | None = None,
-        depth_branch: nn.Module | None = None,
         pointer_head: nn.Module | None = None,
         pointer_projector: nn.Module | None = None,
-        sam_quantizer_loss_weight: float = 0.0,
-        sam_prompt_distill_loss_weight: float = 0.0,
-        depth_quantizer_loss_weight: float = 0.0,
     ) -> None:
         super().__init__()
         self.sam_branch = sam_branch
-        self.depth_branch = depth_branch
         self.pointer_head = pointer_head
         self.pointer_projector = pointer_projector
-        self.sam_quantizer_loss_weight = float(sam_quantizer_loss_weight)
-        self.sam_prompt_distill_loss_weight = float(sam_prompt_distill_loss_weight)
-        self.depth_quantizer_loss_weight = float(depth_quantizer_loss_weight)
-
-    @staticmethod
-    def _detach_if_disabled(loss_tensor: torch.Tensor, weight: float) -> torch.Tensor:
-        if weight > 0.0 or not torch.is_tensor(loss_tensor):
-            return loss_tensor
-        return loss_tensor.detach()
 
     def _zero_output(self, hidden_states: torch.Tensor) -> dict[str, torch.Tensor]:
         zero = hidden_states.new_zeros(())
@@ -93,10 +79,6 @@ class AnchorSupervisor(nn.Module):
             "sam_alignment_loss": zero.clone(),
             "sam_empty_loss": zero.clone(),
             "sam_empty_active": zero.clone(),
-            "sam_quantizer_loss": zero.clone(),
-            "sam_prompt_distill_loss": zero.clone(),
-            "depth_alignment_loss": zero.clone(),
-            "depth_quantizer_loss": zero.clone(),
             "object_depth_loss": zero.clone(),
             "object_depth_active": zero.clone(),
             "dino_loss": zero.clone(),
@@ -106,7 +88,6 @@ class AnchorSupervisor(nn.Module):
             "gist_depth_loss": zero.clone(),
             "gist_depth_active": zero.clone(),
             "sam_active": zero.clone(),
-            "depth_active": zero.clone(),
             "pointer_ref_loss": zero.clone(),
             "pointer_ref_n": zero.clone(),
             "pointer_ref_correct": zero.clone(),
@@ -245,12 +226,6 @@ class AnchorSupervisor(nn.Module):
         loss = (1.0 - torch.nn.functional.cosine_similarity(proj.float(), tgt.float(), dim=-1)).mean()
         return loss, len(q_hs), 0
 
-    @staticmethod
-    def _empty_visual_latents(hidden_states: torch.Tensor) -> list[torch.Tensor]:
-        batch_size = int(hidden_states.size(0))
-        hidden_size = int(hidden_states.size(-1))
-        return [hidden_states.new_zeros((0, hidden_size)) for _ in range(batch_size)]
-
     def forward(
         self,
         *,
@@ -260,15 +235,10 @@ class AnchorSupervisor(nn.Module):
         labels: torch.Tensor | None = None,
         sam3_segment_prompts=None,
         sam3_precomputed_masks_file=None,
-        export_visual_thoughts: bool = False,
-        export_back_projections: bool = False,
         pointer_targets=None,
         pointer_token_id: int | None = None,
     ) -> dict[str, torch.Tensor]:
         output = self._zero_output(hidden_states)
-        if export_visual_thoughts:
-            output["visual_sam_latents"] = self._empty_visual_latents(hidden_states)
-            output["visual_depth_latents"] = self._empty_visual_latents(hidden_states)
 
         if self.pointer_projector is not None and pointer_targets is not None and pointer_token_id is not None:
             # v70_fixed: feature-regression pointer (projector -> cosine to target SAM-mean). Reuses the
@@ -301,19 +271,6 @@ class AnchorSupervisor(nn.Module):
             output["sam_bce_loss"] = sam_output["sam_bce_loss"]
             output["sam_dice_loss"] = sam_output["sam_dice_loss"]
             output["sam_alignment_loss"] = sam_output["sam_alignment_loss"]
-            output["sam_quantizer_loss"] = sam_output.get("sam_quantizer_loss", output["sam_quantizer_loss"])
-            output["sam_prompt_distill_loss"] = sam_output.get(
-                "sam_prompt_distill_loss",
-                output["sam_prompt_distill_loss"],
-            )
-            output["sam_quantizer_loss"] = self._detach_if_disabled(
-                output["sam_quantizer_loss"],
-                self.sam_quantizer_loss_weight,
-            )
-            output["sam_prompt_distill_loss"] = self._detach_if_disabled(
-                output["sam_prompt_distill_loss"],
-                self.sam_prompt_distill_loss_weight,
-            )
             output["sam_active"] = sam_output["sam_active"]
             # v86 <|sam_empty|>. This dict is forwarded key by key, so a branch loss that is not
             # named here is silently dropped -- the branch computes it and nothing ever sees it.
@@ -327,51 +284,6 @@ class AnchorSupervisor(nn.Module):
             output["gist_dino_active"] = sam_output.get("gist_dino_active", output["gist_dino_active"])
             output["gist_depth_loss"] = sam_output.get("gist_depth_loss", output["gist_depth_loss"])
             output["gist_depth_active"] = sam_output.get("gist_depth_active", output["gist_depth_active"])
-            for key, value in sam_output.items():
-                if key.startswith("sam_quantizer_") and key != "sam_quantizer_loss":
-                    output[key] = value
-            if export_visual_thoughts:
-                output["visual_sam_latents"] = self.sam_branch.export_sam_slot_latents(
-                    input_ids=input_ids,
-                    hidden_states=hidden_states,
-                    labels=labels,
-                )
-            if export_back_projections:
-                output["sam_back_projections"] = self.sam_branch.extract_sam_back_projections(
-                    input_ids=input_ids,
-                    hidden_states=hidden_states,
-                    labels=labels,
-                )
-
-        if self.depth_branch is not None:
-            depth_output = self.depth_branch(
-                input_ids=input_ids,
-                hidden_states=hidden_states,
-                labels=labels,
-                images=images,
-            )
-            output["depth_alignment_loss"] = depth_output["depth_alignment_loss"]
-            output["depth_quantizer_loss"] = depth_output.get("depth_quantizer_loss", output["depth_quantizer_loss"])
-            output["depth_quantizer_loss"] = self._detach_if_disabled(
-                output["depth_quantizer_loss"],
-                self.depth_quantizer_loss_weight,
-            )
-            output["depth_active"] = depth_output["depth_active"]
-            for key, value in depth_output.items():
-                if key.startswith("depth_quantizer_") and key != "depth_quantizer_loss":
-                    output[key] = value
-            if export_visual_thoughts:
-                output["visual_depth_latents"] = self.depth_branch.export_depth_group_latents(
-                    input_ids=input_ids,
-                    hidden_states=hidden_states,
-                    labels=labels,
-                )
-            if export_back_projections:
-                output["depth_back_projections"] = self.depth_branch.extract_depth_back_projections(
-                    input_ids=input_ids,
-                    hidden_states=hidden_states,
-                    labels=labels,
-                )
 
         return output
 

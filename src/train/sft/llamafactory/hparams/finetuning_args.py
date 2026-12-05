@@ -614,16 +614,6 @@ class FinetuningArguments(
             )
         },
     )
-    sam_prompt_distill_log_scale: bool = field(
-        default=False,
-        metadata={
-            "help": (
-                "Apply log1p to the SAM prompt distill loss before multiplying by "
-                "`sam_prompt_distill_loss_weight`. Compresses large MSE values (e.g. 100k→12) "
-                "without killing the gradient when the loss is small, stabilizing training."
-            )
-        },
-    )
 
     def __post_init__(self):
         def split_arg(arg):

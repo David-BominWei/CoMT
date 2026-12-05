@@ -43,12 +43,6 @@ if TYPE_CHECKING:
 
 logger = logging.get_logger(__name__)
 
-NEW_TOKENS = [
-    "<SUMMARY>", "</SUMMARY>",
-    "<CAPTION>", "</CAPTION>",
-    "<REASONING>", "</REASONING>",
-    "<CONCLUSION>", "</CONCLUSION>",
-]
 
 class CustomSeq2SeqTrainer(Seq2SeqTrainer):
     r"""Inherits Seq2SeqTrainer to compute generative metrics such as BLEU and ROUGE."""
@@ -97,91 +91,6 @@ class CustomSeq2SeqTrainer(Seq2SeqTrainer):
         # Verify FP8 status after trainer initialization (accelerator should be available)
         if model_args is not None and model_args.fp8 and hasattr(self, "accelerator"):
             verify_fp8_status(self.accelerator, model_args)
-            
-        self._only_update_new_token_rows = getattr(finetuning_args, "apply_embed_lr", False)
-        if self._only_update_new_token_rows:
-            logger.info_rank0("CustomSeq2SeqTrainer: only updating new token rows in embedding/lm_head.")
-        
-        self._new_token_ids = None
-        if self._only_update_new_token_rows:
-            self._new_token_ids = self._build_new_token_ids()
-            
-    def _build_new_token_ids(self):
-        """
-        返回 shape [K] 的 LongTensor，内容是新增 tokens 的 ids。
-        """
-        tok = self.processing_class  # tokenizer
-        ids = []
-        for t in NEW_TOKENS:
-            tid = tok.convert_tokens_to_ids(t)
-            if tid is None or tid == tok.unk_token_id:
-                raise ValueError(f"Token {t} not in tokenizer vocab (id={tid}).")
-            ids.append(tid)
-        # 先放 CPU，真正用的时候再搬到 device
-        return torch.tensor(ids, dtype=torch.long)
-
-    @staticmethod
-    def _mask_grad_rows_(W: torch.Tensor, keep_ids: torch.Tensor):
-        """
-        原地把 W.grad 除 keep_ids 行之外全部清零。
-        W: embedding / lm_head weight
-        keep_ids: [K] long tensor on same device
-        """
-        if W is None or W.grad is None:
-            return
-        grad = W.grad
-        # grad: [vocab, dim]
-        mask = torch.zeros(grad.size(0), device=grad.device, dtype=torch.bool)
-        mask[keep_ids] = True
-        grad.mul_(mask.unsqueeze(1))
-
-    def _apply_new_token_grad_mask_(self, model: torch.nn.Module):
-        """
-        只更新新增 token 对应的 embedding/lm_head 行，并对这些行的梯度做放大（等效更高 lr）。
-        兼容 DDP / Deepspeed：先 unwrap 得到底层模型。
-        """
-        if not self._only_update_new_token_rows:
-            return
-        if self._new_token_ids is None:
-            return
-
-        # ===== 关键：unwrap DDP / DeepSpeed =====
-        raw_model = model
-        if hasattr(raw_model, "module"):  # DDP
-            raw_model = raw_model.module
-        # accelerate 提供的 unwrap（更通用），如果可用优先
-        if hasattr(self, "accelerator") and self.accelerator is not None:
-            try:
-                raw_model = self.accelerator.unwrap_model(model)
-            except Exception:
-                pass
-
-        device = next(raw_model.parameters()).device
-        keep_ids = self._new_token_ids.to(device)
-
-        grad_scale = float(getattr(self.finetuning_args, "new_token_grad_scale", 1.0))
-
-        def _mask_and_scale_(W: torch.Tensor):
-            if W is None or W.grad is None:
-                return
-            g = W.grad
-            mask = torch.zeros(g.size(0), device=g.device, dtype=torch.bool)
-            mask[keep_ids] = True
-            g.mul_(mask.unsqueeze(1))
-            if grad_scale != 1.0:
-                g[keep_ids] *= grad_scale
-
-        # input embeddings
-        in_emb = raw_model.get_input_embeddings()
-        if in_emb is not None and hasattr(in_emb, "weight"):
-            _mask_and_scale_(in_emb.weight)
-
-        # output embeddings (lm_head)
-        out_emb = raw_model.get_output_embeddings()
-        if out_emb is not None and hasattr(out_emb, "weight"):
-            _mask_and_scale_(out_emb.weight)
-
-
 
     def training_step(self, model: torch.nn.Module, inputs: dict, *args, **kwargs) -> torch.Tensor:
         model.train()
@@ -194,7 +103,6 @@ class CustomSeq2SeqTrainer(Seq2SeqTrainer):
             loss = loss / self.args.gradient_accumulation_steps
 
         self.accelerator.backward(loss)
-        self._apply_new_token_grad_mask_(model)
         return loss.detach()
 
     
