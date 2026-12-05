@@ -880,7 +880,8 @@ class SamBranch(nn.Module):
             try:
                 import numpy as _np
                 depths = _np.load(path)["object_depths"].astype("float32").tolist()
-            except Exception:
+            except Exception as error:
+                self._warn_unreadable("object_depth_masks_dir", path, error)
                 depths = None
         self._object_depth_cache[key] = depths
         if len(self._object_depth_cache) > 4096:
@@ -901,7 +902,8 @@ class SamBranch(nn.Module):
         if os.path.exists(path):
             try:
                 feats = np.load(path)["object_dino"].astype("float32")
-            except Exception:
+            except Exception as error:
+                self._warn_unreadable("dino_masks_dir", path, error)
                 feats = None
         self._object_dino_cache[key] = feats
         if len(self._object_dino_cache) > 4096:
@@ -938,7 +940,8 @@ class SamBranch(nn.Module):
                 # da_native: 4 mean-pooled DepthAnything intermediate levels [4,1024], L2-normed.
                 gda = d["gdepth_da"].astype("float32") if "gdepth_da" in d else None
                 val = (gd, gp, gm, gda)
-            except Exception:
+            except Exception as error:
+                self._warn_unreadable("global_gist_dir", path, error)
                 val = (None, None, None, None)
         self._global_gist_cache[key] = val
         if len(self._global_gist_cache) > 4096:
@@ -955,6 +958,16 @@ class SamBranch(nn.Module):
                 "%s: field file missing or unreadable (%s, image %s); its loss term is 0 for this image. "
                 "%d such images so far in this process. Check that %s points to the complete cache.",
                 arg_name, path, image_path, n, arg_name)
+
+    def _warn_unreadable(self, what, path, error):
+        """A cache file that exists but cannot be read silently turns its loss term into 0 for that sample, so say so:
+        the first 5 cases, then every 1000th (counted per kind of file and per process)."""
+        counts = self.__dict__.setdefault("_unreadable_counts", {})
+        n = counts[what] = counts.get(what, 0) + 1
+        if n <= 5 or n % 1000 == 0:
+            _logger.warning(
+                "%s: cannot read %s (%s: %s); its loss term is 0 for this sample. %d such files so far in this process.",
+                what, path, type(error).__name__, error, n)
 
     def _load_dino_field(self, image_path):
         """load the FULL DINOv2 patch field [gh,gw,D] for an image (md5(path-string) key, matches

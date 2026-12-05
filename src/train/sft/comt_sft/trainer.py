@@ -1462,8 +1462,10 @@ class CoMTTrainer(Seq2SeqTrainer):
                             step=step,
                         )
                         self._last_wandb_step = step
-            except Exception:
-                pass
+            except Exception as error:
+                if not getattr(self, "_wandb_log_failed", False):
+                    self._wandb_log_failed = True
+                    logger.warning_rank0(f"wandb logging failed; training continues (reported once): {error!r}")
 
         if return_outputs:
             return loss, outputs
