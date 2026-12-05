@@ -1,12 +1,12 @@
 """Check that every file the CoMT SFT warm-up reads is present and readable for the rows that use it.
 
-  python scripts/check_sft_caches.py <COMT_SFT_DATA> [dataset json, default comt_v95_depthall.json]
+  python scripts/check_sft_caches.py <COMT_SFT_DATA> [dataset json, default comt_sft.json]
 
 A file is required where the trace uses it, with the same rules as the scripts that write it:
-  images, v80_dino_field             every image
-  v95_global_gist                    images of rows with a global block (<|gdino_start|> or <|gdepth_start|>)
-  v95_depth_field                    images of rows with a depth block (<|gdepth_start|>), as in build_sft_caches.py
-  sam_masks and the per-object       rows with a SAM mask file (sam3_precomputed_masks_file)
+  images, dino_field            every image
+  global_gist                   images of rows with a global block (<|gdino_start|> or <|gdepth_start|>)
+  depth_field                   images of rows with a depth block (<|gdepth_start|>), as in build_sft_caches.py
+  sam_masks and the per-object  rows with a SAM mask file (sam3_precomputed_masks_file)
   depth / DINOv2 targets
 Every .npz is opened and must hold its arrays, so truncated or damaged files are caught too.
 Exits with status 1 and lists what is missing or unreadable. A missing file would otherwise turn its loss term into 0
@@ -56,7 +56,7 @@ def problem(path, arrays):
 
 def main():
     root = os.path.abspath(sys.argv[1])
-    name = sys.argv[2] if len(sys.argv) > 2 else "comt_v95_depthall.json"
+    name = sys.argv[2] if len(sys.argv) > 2 else "comt_sft.json"
     rows = json.load(open(os.path.join(root, name)))
 
     need_global, need_depth, masks = {}, {}, set()
@@ -74,11 +74,11 @@ def main():
     J = os.path.join
     checks = {  # cache -> ([files], arrays each .npz must hold)
         "images": ([J(root, im) for im in images], ()),
-        "v80_dino_field": ([J(root, "v80_dino_field", key(im) + ".npz") for im in images], ("field", "grid")),
-        "v95_global_gist": ([J(root, "v95_global_gist", key(im) + ".npz") for im in images if need_global[im]],
-                            ("gdino", "gdepth_map")),
-        "v95_depth_field": ([J(root, "v95_depth_field", key(im) + ".npz") for im in images if need_depth[im]],
-                            ("field", "grid", "levels")),
+        "dino_field": ([J(root, "dino_field", key(im) + ".npz") for im in images], ("field", "grid")),
+        "global_gist": ([J(root, "global_gist", key(im) + ".npz") for im in images if need_global[im]],
+                        ("gdino", "gdepth_map")),
+        "depth_field": ([J(root, "depth_field", key(im) + ".npz") for im in images if need_depth[im]],
+                        ("field", "grid", "levels")),
         "sam_masks": ([J(root, m) for m in masks], ()),
         "sam_masks/sam3_1per_mask_depth": ([J(root, "sam_masks/sam3_1per_mask_depth", os.path.basename(m)) for m in masks],
                                            ("object_depths",)),

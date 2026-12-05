@@ -6,8 +6,8 @@
 #   GPUS=0,1,2,3 COMT_SFT_DATA=<sft data dir> COMT_TEACHERS_DIR=<expert weights> COMT_OUTPUT_DIR=<out> \
 #     bash scripts/train_comt_stage1_warmup.sh [extra key=value overrides]
 #
-# COMT_SFT_DATA holds comt_v95_depthall.json and the precomputed teacher caches the config reads:
-#   sam_masks/sam3_1per_mask_depth, sam_masks/sam3_1per_mask_dino, v95_global_gist, v95_depth_field, v80_dino_field
+# COMT_SFT_DATA holds comt_sft.json and the precomputed teacher caches the config reads:
+#   sam_masks/sam3_1per_mask_depth, sam_masks/sam3_1per_mask_dino, global_gist, depth_field, dino_field
 # COMT_TEACHERS_DIR/sam3/sam3.pt is the frozen SAM3 that decodes the SAM-token prompts during training.
 # Optional: MODEL_PATH (default COMT_TEACHERS_DIR/Qwen3-VL-4B-Instruct, the pinned copy of download_weights.sh BASE=1),
 # RUN_NAME, TOKENIZED_PATH, MASTER_PORT.
@@ -27,7 +27,7 @@ if [ -z "${MODEL_PATH:-}" ]; then
   [ -f "$MODEL_PATH/config.json" ] || { echo "no base model at $MODEL_PATH: set MODEL_PATH or run BASE=1 bash scripts/download_weights.sh" >&2; exit 1; }
 fi
 RUN_NAME=${RUN_NAME:-comt_warmup}
-TOKENIZED_PATH=${TOKENIZED_PATH:-$COMT_OUTPUT_DIR/tokenized/comt_v95_depthall_instruct}
+TOKENIZED_PATH=${TOKENIZED_PATH:-$COMT_OUTPUT_DIR/tokenized/comt_sft_instruct}
 NP=$(echo "${GPUS//,/ }" | wc -w)
 EFF=32
 GA=$(( EFF / NP ))
@@ -35,8 +35,8 @@ GA=$(( EFF / NP ))
 
 # dataset registry: the comt stage opens the json by the path given here, so it must be absolute; image and mask paths
 # inside the json are relative to COMT_SFT_DATA (media_dir), as are the keys of the per-image caches (cache_key_root).
-# SFT_DATASET names the json (train_pure_stage1_warmup.sh uses the no-token twin comt_v95_depthall_notok).
-SFT_DATASET=${SFT_DATASET:-comt_v95_depthall}
+# SFT_DATASET names the json (train_pure_stage1_warmup.sh uses the no-token twin comt_sft_pure).
+SFT_DATASET=${SFT_DATASET:-comt_sft}
 DATASET_DIR=$COMT_OUTPUT_DIR/dataset_info
 mkdir -p "$DATASET_DIR" "$COMT_OUTPUT_DIR/logs" "$COMT_OUTPUT_DIR/checkpoints"
 printf '{\n  "%s": {"file_name": "%s"}\n}\n' "$SFT_DATASET" "$COMT_SFT_DATA/$SFT_DATASET.json" > "$DATASET_DIR/dataset_info.json"
@@ -72,10 +72,10 @@ python3 -m llamafactory.cli train configs/comt_sft.yaml \
   tokenized_path="$TOKENIZED_PATH" \
   object_depth_masks_dir="$D/sam_masks/sam3_1per_mask_depth" \
   dino_masks_dir="$D/sam_masks/sam3_1per_mask_dino" \
-  global_gist_dir="$D/v95_global_gist" \
+  global_gist_dir="$D/global_gist" \
   cache_key_root="$D" \
-  gdepth_field_dir="$D/v95_depth_field" \
-  dino_field_dir="$D/v80_dino_field" \
+  gdepth_field_dir="$D/depth_field" \
+  dino_field_dir="$D/dino_field" \
   deepspeed="$SFT/configs/ds_z2.json" \
   output_dir="$COMT_OUTPUT_DIR/checkpoints/$RUN_NAME" run_name="$RUN_NAME" \
   gradient_accumulation_steps="$GA" "$@" 2>&1 | tee -a "$COMT_OUTPUT_DIR/logs/$RUN_NAME.log"

@@ -1,8 +1,8 @@
 """Build the two dense per-image teacher caches of the SFT warm-up that are not in the data release:
 
-  <COMT_SFT_DATA>/v80_dino_field/<key>.npz    DINOv2 patch field, field[37,37,1024] fp16 + grid    every image
-  <COMT_SFT_DATA>/v95_depth_field/<key>.npz   Depth Anything V2 levels [4,11,17,23], field[4,37,37,1024] fp16 + grid + levels
-                                              images whose trace has a depth span (<|gdepth_start|>)
+  <COMT_SFT_DATA>/dino_field/<key>.npz    DINOv2 patch field, field[37,37,1024] fp16 + grid    every image
+  <COMT_SFT_DATA>/depth_field/<key>.npz   Depth Anything V2 levels [4,11,17,23], field[4,37,37,1024] fp16 + grid + levels
+                                          images whose trace has a depth span (<|gdepth_start|>)
 with key = md5(path of the image relative to COMT_SFT_DATA)[:16], the key rule of the released data
 (cache_key_root in the launcher). Deterministic functions of the images and the frozen experts (comt_model.teachers),
 so the result equals the caches of the original run. About 13 GB (DINO) + 98 GB (depth) for the 10,834 images,
@@ -24,8 +24,8 @@ from comt_model.teachers import DA_LEVELS, CoMTTeachers
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("data_dir", help="COMT_SFT_DATA (holds comt_v95_depthall.json and images/)")
-    ap.add_argument("--json", default="comt_v95_depthall.json")
+    ap.add_argument("data_dir", help="COMT_SFT_DATA (holds comt_sft.json and images/)")
+    ap.add_argument("--json", default="comt_sft.json")
     ap.add_argument("--shard", default="0/1", help="i/n: process every n-th image starting at i")
     ap.add_argument("--only", choices=["dino", "depth"], help="build one cache only")
     ap.add_argument("--limit", type=int, default=0, help="stop after this many images (testing)")
@@ -41,7 +41,7 @@ def main():
     images = sorted(need_depth)[i::n]
     if a.limit:
         images = images[: a.limit]
-    dino_dir, depth_dir = os.path.join(root, "v80_dino_field"), os.path.join(root, "v95_depth_field")
+    dino_dir, depth_dir = os.path.join(root, "dino_field"), os.path.join(root, "depth_field")
     os.makedirs(dino_dir, exist_ok=True)
     os.makedirs(depth_dir, exist_ok=True)
     load = tuple(x for x in ("dino", "depth") if a.only in (None, x))

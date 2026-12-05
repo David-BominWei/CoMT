@@ -272,7 +272,6 @@ class CoMTDataset(Dataset):
         prompt_fields = (
             "sam3_segmentation_prompts",
             "sam3_objects",
-            "sam3_prompts_v2",
             "sam3_text_prompts",
             "sam3_prompts",
             "sam_text_prompts",
@@ -318,7 +317,6 @@ class CoMTDataset(Dataset):
         prompt_fields = (
             "sam3_segmentation_prompts",
             "sam3_objects",
-            "sam3_prompts_v2",
             "sam3_text_prompts",
             "sam3_prompts",
             "sam_text_prompts",
@@ -991,7 +989,13 @@ class CoMTDataset(Dataset):
 
         # pointer supervision: 1-based final-tag index per <point> occurrence (text order)
         # -> 0-based SAM-span ordinal, matching the order of the SAM spans in the text.
-        pointer_targets = sources.get('v49_pointer_tag_idx')
+        renamed = [k for k in sources if k.endswith('_pointer_tag_idx')]
+        if renamed:
+            raise ValueError(
+                f"The data rows carry the field `{renamed[0]}`, which is not read: the pointer targets are in "
+                "`pointer_tag_idx`. Rename the field or run scripts/prepare_data.py again."
+            )
+        pointer_targets = sources.get('pointer_tag_idx')
         if isinstance(pointer_targets, list) and pointer_targets:
             pointer_targets = [int(t) - 1 for t in pointer_targets if int(t) >= 1]
         else:

@@ -19,7 +19,7 @@ from torch import nn
 class PointerHead(nn.Module):
     """pointer-reference resolution (pointer-network style): scaled dot-product between the
     hidden state at a <point> token (query) and each prior SAM anchor span's mean pad hidden
-    (keys). Trained with CE over prior anchors against `v49_pointer_tag_idx` targets; at
+    (keys). Trained with CE over prior anchors against `pointer_tag_idx` targets; at
     inference the argmax key is the resolved referent."""
 
     def __init__(self, hidden_size: int, head_dim: int = 256) -> None:

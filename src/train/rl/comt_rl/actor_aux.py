@@ -691,7 +691,7 @@ class CoMTAux(nn.Module):
         if path not in self._sam_states:
             try:
                 img = Image.open(path).convert("RGB")
-                if max(img.size) > 4096:            # v3mi has images up to 176 MP; SAM3 works at 1024 px anyway
+                if max(img.size) > 4096:            # the RL data has images up to 176 MP; SAM3 works at 1024 px anyway
                     img.thumbnail((4096, 4096), Image.LANCZOS)
                 st = self.sam.image_state(img)
             except Exception:

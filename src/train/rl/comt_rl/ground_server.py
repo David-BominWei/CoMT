@@ -20,7 +20,7 @@ import gc
 import hashlib
 import re
 from PIL import Image as _PILImage
-_PILImage.MAX_IMAGE_PIXELS = None          # v3mi has 711 images above 16 MP (wemath diagrams up to 176 MP): no bomb warning,
+_PILImage.MAX_IMAGE_PIXELS = None          # the RL data has 711 images above 16 MP (wemath diagrams up to 176 MP): no bomb warning,
 MAX_SIDE = 4096                             # and every image is capped to 4096 px on its long side before the teachers see it
 
 
@@ -140,7 +140,7 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
              teachers=None, client=None, status_log=None):
     # mi_assign: "legacy" = every span assigned against every image; "bind" = span -> image first
     # (near cue strict, inherited cue preferred, else best score), then per-image instance assignment over that image's spans only.
-    # noun_fallback (v2 only): when SAM3 finds nothing for a span's phrase ("dark visor"), retry with the plain category
+    # noun_fallback (version 2 only): when SAM3 finds nothing for a span's phrase ("dark visor"), retry with the plain category
     # the extractor also returns ("visor"); attribute-heavy phrases were the main cause of false "ungrounded" spans
     # teachers / extractor client are injectable so the failure-injection tests
     # drive the whole request path on CPU with fakes that raise OOM / dtype / IO errors.
@@ -340,7 +340,7 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
             ext = None
         return _analyze(req, phrases, ext)      # the teachers are on the GPU from _enter() until _leave()
 
-    def _analyze(req, phrases, v2ext=None):   # v2ext[i] = (targets, spans[, extra]) for version 2
+    def _analyze(req, phrases, quality_ext=None):   # quality_ext[i] = (targets, spans[, extra]) for version 2
         """an item may carry several images (`images`); every span is grounded against each of them
         and keeps the image where its phrase is found with the highest SAM3 confidence (span_image, -1 = nowhere). The
         mask file and the result carry span_image; target_path joins the per-image target files with '|' (image k <->
@@ -348,7 +348,7 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
         items = req.items
         results = [None] * len(items)
         imgs_of = [list(it.images) if it.images else [it.image] for it in items]
-        v2 = req.version == 2
+        quality = req.version == 2
         by_image = {}
         for i, paths in enumerate(imgs_of):
             for k, p in enumerate(paths):
@@ -372,18 +372,18 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
                     stage = "sam"
                     if img is not None and need:
                         ids = sorted({i for i, _ in need})
-                        cats = {i: [sp.get("category") for sp in v2ext[i][1]] if v2 and noun_fallback else [] for i in ids}
+                        cats = {i: [sp.get("category") for sp in quality_ext[i][1]] if quality and noun_fallback else [] for i in ids}
                         all_ph = sorted({p for i in ids for p in phrases[i] if p} |
-                                        ({t for i in ids for t in v2ext[i][0]} if v2 else set()) |
+                                        ({t for i in ids for t in quality_ext[i][0]} if quality else set()) |
                                         {c for i in ids for c in cats[i] if c})
-                        cands = dict(zip(all_ph, teachers.sam_candidates(img, all_ph, max_per_text=GQ.MAX_INST if v2 else 8,
-                                                                         with_scores=v2)))
+                        cands = dict(zip(all_ph, teachers.sam_candidates(img, all_ph, max_per_text=GQ.MAX_INST if quality else 8,
+                                                                         with_scores=quality)))
                         for i, k in need:
                             cands_ik[(i, k)] = [(cands.get(p, []) if p else []) or
                                                 (cands.get(cats[i][j], []) if j < len(cats[i]) and cats[i][j] and p else [])
                                                 for j, p in enumerate(phrases[i])]
-                            if v2:
-                                tinst_ik[(i, k)] = {t: [m for m, _ in cands.get(t, [])] for t in v2ext[i][0]}
+                            if quality:
+                                tinst_ik[(i, k)] = {t: [m for m, _ in cands.get(t, [])] for t in quality_ext[i][0]}
                         # every phrase WITHOUT a candidate at the normal confidence gets a LOW-confidence pass (0.3);
                         # found there = "SAM3 unsure": an object span is neither grounded nor contradicted, an absence claim
                         # neither confirmed nor false. Nothing even at 0.3 = contradicted object claim / confirmed absence.
@@ -413,25 +413,25 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
             if not ph or not have:
                 results[i] = {"phrases": ph or [], "dup": [], "grounded": [], "mask_path": "", "target_path": tpath,
                               "n_images": n_img, "span_image": []}
-                if v2:   # spans present but nothing groundable: all spans ungrounded
+                if quality:   # spans present but nothing groundable: all spans ungrounded
                     results[i].update(feats=[{"grounded": False, "dup": False, "target": sp.get("target"), "p": sp.get("p", 0.0),
-                                              "area": 0.0, "s": 0.0, "h": 0.0, "image": -1} for sp in v2ext[i][1]],
-                                      tgt=0.0, red=0.0, targets=v2ext[i][0], target_n={})
+                                              "area": 0.0, "s": 0.0, "h": 0.0, "image": -1} for sp in quality_ext[i][1]],
+                                      tgt=0.0, red=0.0, targets=quality_ext[i][0], target_n={})
                     if req.count_aware:
-                        results[i].update(cov=0.0, pt_new=v2ext[i][2].get("pt_new", 0),
-                                          count_targets=v2ext[i][2].get("count_targets", []), expect={}, pt_refs=v2ext[i][2].get("pt_refs", []))
+                        results[i].update(cov=0.0, pt_new=quality_ext[i][2].get("pt_new", 0),
+                                          count_targets=quality_ext[i][2].get("count_targets", []), expect={}, pt_refs=quality_ext[i][2].get("pt_refs", []))
                 continue
             n = len(ph)
-            wheres = [sp.get("where") for sp in v2ext[i][1]] if v2 else None
+            wheres = [sp.get("where") for sp in quality_ext[i][1]] if quality else None
             per_img = {}
             for k in have:
-                if v2:
+                if quality:
                     mk_, sk_, dk_ = GQ.assign_scored(ph, cands_ik[(i, k)], wheres)
                 else:
                     mk_, dk_ = assign_masks(ph, cands_ik[(i, k)]); sk_ = [1.0] * n
                 per_img[k] = (mk_, sk_, dk_)
             masks, scores, dup, span_image = [None] * n, [0.0] * n, [False] * n, [-1] * n
-            if mi_assign == "bind" and n_img > 1 and v2:
+            if mi_assign == "bind" and n_img > 1 and quality:
                 # (1) span -> image. A near cue names the image and is strict (phrase not found there = ungrounded); an
                 # inherited cue is a preference with fallback; no cue = the image where the phrase scores highest. (2) per
                 # image, assign_scored over THAT image's spans only, so image k's instance pool is exhausted by image k's spans
@@ -468,7 +468,7 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
                 cues = [None] * n
             else:
                 cues = span_image_cues(it.text, n) if n_img > 1 else [None] * n
-            for j in (range(n) if not (mi_assign == "bind" and n_img > 1 and v2) else ()):   # legacy: best image per span: the image the text names if the phrase is found there, else the
+            for j in (range(n) if not (mi_assign == "bind" and n_img > 1 and quality) else ()):   # legacy: best image per span: the image the text names if the phrase is found there, else the
                 best = None      # grounded image with the highest confidence; else a duplicate somewhere; else nothing
                 cj = cues[j]
                 if cj is not None and cj in per_img:   # the text names an image: the claim is about THAT image only
@@ -493,8 +493,8 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
                         break
             cands_span = [cands_ik.get((i, span_image[j] if span_image[j] >= 0 else have[0]), [[]] * n)[j] for j in range(n)]
             feats, tgt, red = None, 0.0, 0.0
-            if v2:
-                feats, tgt, red = GQ.features_multi(v2ext[i][1], masks, scores, dup, span_image, {k: tinst_ik.get((i, k), {}) for k in have})
+            if quality:
+                feats, tgt, red = GQ.features_multi(quality_ext[i][1], masks, scores, dup, span_image, {k: tinst_ik.get((i, k), {}) for k in have})
             arr = np.stack([m if m is not None else np.zeros((256, 256), np.uint8) for m in masks])
             good = [j for j, (m, d) in enumerate(zip(masks, dup)) if m is not None and not d]
             od = np.zeros(len(masks), np.float32)
@@ -503,7 +503,7 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
                 if dense is not None and gk:
                     od[gk] = CoMTTeachers.object_depths([masks[j] for j in gk], dense)
             extra = {}
-            if v2:   # all candidates per span (from the span's image), for the actor's decoded-mask matching
+            if quality:   # all candidates per span (from the span's image), for the actor's decoded-mask matching
                 uniq, cidx = {}, np.full((n, GQ.MAX_INST), -1, np.int16)
                 for j, cl in enumerate(cands_span):
                     ki = span_image[j] if span_image[j] >= 0 else have[0]
@@ -525,31 +525,31 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
                           "span_image": [int(k) for k in span_image],
                           "low_found": [any(low_ik.get((i, k), [False] * n)[j] for k in have) for j in range(n)]}
             results[i]["empty_low_found"] = results[i]["low_found"]   # compat name
-            if v2:
+            if quality:
                 target_n = {}
                 for k in have:
                     for t, ms in tinst_ik.get((i, k), {}).items():
                         target_n[t] = target_n.get(t, 0) + len(ms)
-                results[i].update(feats=feats, tgt=tgt, red=red, targets=v2ext[i][0], target_n=target_n,
-                                  categories=[sp.get("category") for sp in v2ext[i][1]],
-                                  wheres=[sp.get("where") for sp in v2ext[i][1]], via_category=[])
+                results[i].update(feats=feats, tgt=tgt, red=red, targets=quality_ext[i][0], target_n=target_n,
+                                  categories=[sp.get("category") for sp in quality_ext[i][1]],
+                                  wheres=[sp.get("where") for sp in quality_ext[i][1]], via_category=[])
                 if req.count_aware:
-                    ct = v2ext[i][2].get("count_targets", [])
+                    ct = quality_ext[i][2].get("count_targets", [])
                     tinst_union = {}
                     for k in have:
                         for t, ms in tinst_ik.get((i, k), {}).items():
                             tinst_union.setdefault(t, []).extend(ms)
                     cov, expect = GQ.coverage_count_aware(feats, masks, tinst_union, ct)
-                    results[i].update(cov=cov, pt_new=v2ext[i][2].get("pt_new", 0), count_targets=ct, expect=expect,
-                                      pt_refs=v2ext[i][2].get("pt_refs", []))
+                    results[i].update(cov=cov, pt_new=quality_ext[i][2].get("pt_new", 0), count_targets=ct, expect=expect,
+                                      pt_refs=quality_ext[i][2].get("pt_refs", []))
         # per-item status. An item is "error" when its extractor exhausted its retries or any of its images failed at
         # any stage (open / sam / targets); the results above are unchanged (old clients see what they always saw), the
         # new clients (judge svc_strict) re-post the failed items and abort the step when they keep failing.
         failed = []
         for i, it in enumerate(items):
             errs = [img_err[p] for p in imgs_of[i] if p in img_err]
-            ext_failed = bool(v2 and v2ext[i][2].get("extract_failed"))
-            comp = {"extract": "error" if ext_failed else ("allnull" if (v2 and phrases[i] and all(p is None for p in phrases[i])) else "ok"),
+            ext_failed = bool(quality and quality_ext[i][2].get("extract_failed"))
+            comp = {"extract": "error" if ext_failed else ("allnull" if (quality and phrases[i] and all(p is None for p in phrases[i])) else "ok"),
                     "sam": next((f"error:{e['kind']}" for e in errs if e["stage"] in ("open", "sam")), "ok"),
                     "targets": next((f"error:{e['kind']}" for e in errs if e["stage"] == "targets"), "ok")}
             bad = ext_failed or bool(errs)
@@ -579,7 +579,7 @@ if __name__ == "__main__":
     ap.add_argument("--cache", required=True)
     ap.add_argument("--targets", action="store_true", help="also load DINOv2 + DepthAnything for the head targets")
     ap.add_argument("--offload", action="store_true", help="keep the teachers on CPU between requests (GPU shared with RL)")
-    ap.add_argument("--noun-fallback", action="store_true", help="v2: retry a span's category when its phrase finds nothing")
+    ap.add_argument("--noun-fallback", action="store_true", help="version 2: retry a span's category when its phrase finds nothing")
     ap.add_argument("--mi-assign", choices=["legacy", "bind"], default="legacy", help="multi-image span assignment (see make_app)")
     ap.add_argument("--status-log", default=None, help="JSONL with one status line per request (default <cache>/svc_status.jsonl)")
     a = ap.parse_args()

@@ -66,7 +66,10 @@ code and the `vero_teacher` config.
   reward option `v24` -> `count_aware` (config key, request field of the grounding service, the `*_v24` helpers and
   `PROMPT_V24`, which now end in `count_aware` / `COUNT_AWARE`); the default experiment names (`COMTV96_opd_tokadv_from_ck400` ->
   `comt_rl1`, `COMTV96_opd_decay_from_s100` -> `comt_rl2`, `VERO_I_gspoDS_kl_600` -> `vero_teacher`,
-  `NOTOK96_opd_from_ck400` -> `pure_rl`). Dated and versioned tags were dropped from comments.
+  `NOTOK96_opd_from_ck400` -> `pure_rl`); the data files written by `scripts/prepare_data.py`
+  (`vero_subset_nojudge_v3mi_*` -> `vero_subset_nojudge_multi_image_*`, `vero_subset_nojudge_v2_*` ->
+  `vero_subset_nojudge_*`); the locals `v2` / `v2ext` of `ground_server.py` -> `quality` / `quality_ext`. Dated and
+  versioned tags were dropped from comments.
 - Only these lines changed in the moved code and in `comt_rl/`: imports through the installed packages instead of
   `sys.path` inserts, and paths from environment variables instead of host paths
   (`COMT_TEACHERS_DIR`, `COMT_HEADS_DIR`, `OPENAI_API_KEY` / `COMT_ENV_FILE`). `load_heads` now comes from `comt_model.heads`.

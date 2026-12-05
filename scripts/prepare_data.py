@@ -1,13 +1,14 @@
 """Materialise the released training data (HF dataset Deiweiwei/CoMT-training-data) into the directories the
 launchers read.
 
-  python scripts/prepare_data.py sft <COMT_SFT_DATA>     comt_v95_depthall.json, images/, sam_masks/, v95_global_gist/
-  python scripts/prepare_data.py rl  <COMT_DATA_DIR>     vero_subset_nojudge_{v3mi,v2}_{train,val_small}.verl.jsonl, images/
+  python scripts/prepare_data.py sft <COMT_SFT_DATA>     comt_sft.json, images/, sam_masks/, global_gist/
+  python scripts/prepare_data.py rl  <COMT_DATA_DIR>     vero_subset_nojudge_{multi_image_,}{train,val_small}.verl.jsonl, images/
 
 The SFT per-image caches are keyed by md5(path relative to COMT_SFT_DATA)[:16]; the two dense field caches
-(v95_depth_field, v80_dino_field) are not in the release and are built from the images (src/train/sft/README.md).
-The teacher's v2 files are the original Vero subset: the v3mi rows without the multi-image rows CoMT adds
-(extra_info.multi_image), which v3mi adds to raise the share of multi-image prompts. Needs `datasets` (pip install datasets).
+(depth_field, dino_field) are not in the release and are built from the images (src/train/sft/README.md).
+The `multi_image` files are the RL data of CoMT: the original Vero subset plus the multi-image rows CoMT adds
+(extra_info.multi_image) to raise the share of multi-image prompts. The files without `multi_image` in the name are the
+original Vero subset, which trains the teacher. Needs `datasets` (pip install datasets).
 """
 import argparse
 import hashlib
@@ -36,8 +37,10 @@ def prepare_sft(out, repo):
     rows, written = [], set()
     for sub in ("sam3_1per_mask_depth", "sam3_1per_mask_dino"):
         os.makedirs(os.path.join(out, "sam_masks", sub), exist_ok=True)
-    gist_dir = os.path.join(out, "v95_global_gist")
+    gist_dir = os.path.join(out, "global_gist")
     os.makedirs(gist_dir, exist_ok=True)
+    # the dataset column that holds the pointer targets ends in `pointer_tag_idx` (it carries a prefix in the release)
+    (pointer_column,) = [c for c in ds.column_names if c.endswith("pointer_tag_idx")]
     n = 0
     for r in ds:
         for i, (rel, img) in enumerate(zip(r["image_relpaths"], r["images"])):
@@ -52,9 +55,11 @@ def prepare_sft(out, repo):
         row = {"id": r["id"], "image": r["image_relpaths"], "conversations": r["conversations"], "category": r["category"]}
         if r["tool_usage_label"] is not None:
             row["tool_usage_label"] = r["tool_usage_label"]
-        for k in ("sam3_prompts", "sam3_segmentation_prompts", "sam3_exact_tokens_per_seg", "v49_pointer_tag_idx"):
+        for k in ("sam3_prompts", "sam3_segmentation_prompts", "sam3_exact_tokens_per_seg"):
             if r[k] is not None:
                 row[k] = r[k]
+        if r[pointer_column] is not None:
+            row["pointer_tag_idx"] = r[pointer_column]
         if r["sam3_masks"] is not None:
             rel = f"sam_masks/{r['id']}.npz"
             write(os.path.join(out, rel), r["sam3_masks"])
@@ -66,13 +71,13 @@ def prepare_sft(out, repo):
                 np.savez(os.path.join(out, "sam_masks", "sam3_1per_mask_dino", f"{r['id']}.npz"),
                          object_dino=np.asarray(r["object_dino"], np.float32))
         rows.append(row)
-    with open(os.path.join(out, "comt_v95_depthall.json"), "w") as f:
+    with open(os.path.join(out, "comt_sft.json"), "w") as f:
         json.dump(rows, f, ensure_ascii=False)
     print(f"{out}: {len(rows)} rows, {len(written)} images, {n} global gists")
 
 
-def verify_v2_ids(records, reference_path):
-    """Compare against an original v2 JSONL; multi_image is a provenance flag, not an image count."""
+def verify_original_ids(records, reference_path):
+    """Compare against a JSONL of the original Vero subset; multi_image is a provenance flag, not an image count."""
     from collections import Counter
 
     with open(reference_path, encoding="utf-8") as f:
@@ -84,18 +89,18 @@ def verify_v2_ids(records, reference_path):
     if actual != expected:
         missing, extra = expected - actual, actual - expected
         raise ValueError(
-            f"v2 ID mismatch against {reference_path}: "
+            f"ID mismatch against {reference_path}: "
             f"{sum(missing.values())} missing, {sum(extra.values())} extra; "
             f"examples missing={list(missing)[:5]}, extra={list(extra)[:5]}. "
             "Check the provenance of extra_info.multi_image before using this teacher data."
         )
-    print(f"v2 IDs verified against {reference_path}: {len(records)} rows")
+    print(f"IDs verified against {reference_path}: {len(records)} rows")
 
 
-def prepare_rl(out, repo, verify_v2_from=None):
+def prepare_rl(out, repo, verify_original_from=None):
     for split, name in (("train", "train"), ("val", "val_small")):
         ds = raw_images(load_dataset(repo, "rl", split=split))
-        v3, v2 = [], []
+        multi, original = [], []
         for r in ds:
             for rel, img in zip(r["image_relpaths"], r["images"]):
                 p = os.path.join(out, rel)
@@ -107,17 +112,17 @@ def prepare_rl(out, repo, verify_v2_from=None):
                 e.update({k: r["extra_info"][k] for k in ("multi_image", "n_images", "template", "source_ids", "target_image_index")})
             rec = {"id": r["id"], "data_source": r["data_source"], "prompt": r["prompt"], "images": r["image_relpaths"],
                    "ability": r["ability"], "reward_model": r["reward_model"], "extra_info": e}
-            v3.append(rec)
-            if not e.get("multi_image"):   # rows CoMT added to v3mi
-                v2.append(rec)
-        if verify_v2_from:
-            reference = os.path.join(verify_v2_from, f"vero_subset_nojudge_v2_{name}.verl.jsonl")
-            verify_v2_ids(v2, reference)
-        for tag, recs in (("v3mi", v3), ("v2", v2)):
-            with open(os.path.join(out, f"vero_subset_nojudge_{tag}_{name}.verl.jsonl"), "w") as f:
+            multi.append(rec)
+            if not e.get("multi_image"):   # multi_image marks the rows CoMT added
+                original.append(rec)
+        if verify_original_from:
+            reference = os.path.join(verify_original_from, f"vero_subset_nojudge_{name}.verl.jsonl")
+            verify_original_ids(original, reference)
+        for tag, recs in (("multi_image_", multi), ("", original)):
+            with open(os.path.join(out, f"vero_subset_nojudge_{tag}{name}.verl.jsonl"), "w") as f:
                 for rec in recs:
                     f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        print(f"{out}: {split} {len(v3)} v3mi rows, {len(v2)} v2 rows")
+        print(f"{out}: {split} {len(multi)} rows with the multi-image rows, {len(original)} rows of the original subset")
 
 
 def main():
@@ -125,16 +130,17 @@ def main():
     ap.add_argument("part", choices=["sft", "rl"])
     ap.add_argument("out")
     ap.add_argument("--repo", default=REPO, help="dataset repo id or a local path with the same configs")
-    ap.add_argument("--verify-v2-from", metavar="ORIGINAL_RL_DIR",
-                    help="RL only: require generated v2 train/validation ID multisets to match the original v2 JSONL files")
+    ap.add_argument("--verify-original-from", metavar="ORIGINAL_RL_DIR",
+                    help="RL only: require the ID multisets of the generated original-subset files (train, validation) "
+                         "to match the files of the same names in this directory")
     a = ap.parse_args()
-    if a.verify_v2_from and a.part != "rl":
-        ap.error("--verify-v2-from is only supported for rl")
+    if a.verify_original_from and a.part != "rl":
+        ap.error("--verify-original-from is only supported for rl")
     os.makedirs(a.out, exist_ok=True)
     if a.part == "sft":
         prepare_sft(a.out, a.repo)
     else:
-        prepare_rl(a.out, a.repo, a.verify_v2_from)
+        prepare_rl(a.out, a.repo, a.verify_original_from)
 
 
 if __name__ == "__main__":

@@ -32,5 +32,5 @@ patch and calls into this package.
 
 | file | content |
 |---|---|
-| `heads_config.json` | `hidden_size` 2560, `dino_feature_dim` 1024, `v80_field_grid` 37, `v80_decoder_d_model` 256, `v80_decoder_layers` 2, `gdepth_tokens_per_level` 1, `pointer_projector_hidden` 0 |
+| `heads_config.json` | `hidden_size` 2560, `dino_feature_dim` 1024, `field_grid` 37, `decoder_d_model` 256, `decoder_layers` 2, `gdepth_tokens_per_level` 1, `pointer_projector_hidden` 0 |
 | `anchor_supervisor.bin` or `heads.safetensors` | plain state dict, 87 tensors under `sam_branch.*` and `pointer_projector.*` |

@@ -167,7 +167,7 @@ class CoMTArguments:
         metadata={
             "help": (
                 "pointer-reference head: dot-product between each <point> token's hidden "
-                "state and prior SAM anchor span hiddens, CE-supervised by v49_pointer_tag_idx."
+                "state and prior SAM anchor span hiddens, CE-supervised by pointer_tag_idx."
             )
         },
     )

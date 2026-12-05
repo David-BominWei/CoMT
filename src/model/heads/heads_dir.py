@@ -32,9 +32,9 @@ def default_config(hidden_size=DEFAULT_HIDDEN_SIZE):
     return {
         "hidden_size": int(hidden_size),
         "dino_feature_dim": 1024,
-        "v80_field_grid": 37,
-        "v80_decoder_d_model": 256,
-        "v80_decoder_layers": 2,
+        "field_grid": 37,
+        "decoder_d_model": 256,
+        "decoder_layers": 2,
         "gdepth_tokens_per_level": 1,
         "pointer_projector_hidden": 0,
         "tokens_per_span": {"sam": N_SAM_PADS, "gdino": N_GDINO_PADS, "gdepth": N_GDEPTH_PADS},
@@ -75,8 +75,9 @@ def write_heads_dir(source, out_dir, hidden_size=None, note=None, verify=True):
     sd, info = load_state_dict(source)
     src_cfg = None
     if os.path.isdir(source) and os.path.exists(os.path.join(source, "heads_config.json")):
-        with open(os.path.join(source, "heads_config.json")) as f:
-            src_cfg = json.load(f)
+        from .comt_heads import read_config
+
+        src_cfg = read_config(source)
     cfg = dict(src_cfg) if src_cfg else default_config(hidden_size or DEFAULT_HIDDEN_SIZE)
     if hidden_size and cfg["hidden_size"] != int(hidden_size):
         raise ValueError(f"hidden_size {hidden_size} requested but the source config says {cfg['hidden_size']}")

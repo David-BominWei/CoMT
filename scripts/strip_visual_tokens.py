@@ -8,9 +8,9 @@ Same rows, questions and answers; only the assistant text changes, and only wher
   * "<sam>, " object placeholders (with the comma that follows them)
   * "<point><point_end>" pointer markers (with the space before them)
 The grounding-only fields (SAM3 prompts, mask file) are nulled so no head supervision can attach. Every other byte
-is kept. The output is byte-for-byte the data of the paper's notok ablation (comt_v95_depthall_notok).
+is kept. The output is the data of the paper's ablation without visual tokens (comt_sft_pure).
 
-    python scripts/strip_visual_tokens.py <COMT_SFT_DATA>/comt_v95_depthall.json <COMT_SFT_DATA>/comt_v95_depthall_notok.json
+    python scripts/strip_visual_tokens.py <COMT_SFT_DATA>/comt_sft.json <COMT_SFT_DATA>/comt_sft_pure.json
 """
 import argparse
 import json

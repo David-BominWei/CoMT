@@ -13,13 +13,13 @@ Stage 1, the SFT warm-up: LLaMA-Factory plus our `comt_sft` package (`stage: com
 the per-image global targets are its `gdino` / `gdepth_map` columns) by `python scripts/prepare_data.py sft <COMT_SFT_DATA>`:
 
 ```
-comt_v95_depthall.json        12,800 rows; image and sam3_precomputed_masks_file paths relative to this directory
+comt_sft.json                 12,800 rows; image and sam3_precomputed_masks_file paths relative to this directory
 images/                       10,834 images
 sam_masks/<id>.npz            SAM3 masks; sam3_1per_mask_depth/<id>.npz and sam3_1per_mask_dino/<id>.npz hold the
                               per-object depth and DINOv2 targets (keyed by the mask file's basename)
-v95_global_gist/<key>.npz     per-image global targets (gdino[4,1024], gdepth_map[32,32])
-v95_depth_field/<key>.npz     per-image dense Depth Anything levels, field[4,37,37,1024] fp16  (not released, 98 GB)
-v80_dino_field/<key>.npz      per-image DINOv2 patch field, field[gh,gw,1024] fp16 + grid     (not released, 27 GB)
+global_gist/<key>.npz         per-image global targets (gdino[4,1024], gdepth_map[32,32])
+depth_field/<key>.npz         per-image dense Depth Anything levels, field[4,37,37,1024] fp16  (not released, 98 GB)
+dino_field/<key>.npz          per-image DINOv2 patch field, field[gh,gw,1024] fp16 + grid     (not released, 27 GB)
 ```
 
 The per-image caches are keyed by `md5(path of the image relative to COMT_SFT_DATA)[:16]`; the launcher passes

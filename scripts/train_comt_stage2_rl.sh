@@ -35,8 +35,8 @@ esac
 
 export COMT_RL_ROOT=$ROOT/src/train/rl
 export MODEL_PATH COMT_HEADS_DIR COMT_OPD_TEACHER COMT_TEACHERS_DIR COMT_OUTPUT_DIR
-export TRAIN_FILES=${TRAIN_FILES:-$COMT_DATA_DIR/vero_subset_nojudge_v3mi_train.verl.jsonl}
-export VAL_FILES=${VAL_FILES:-$COMT_DATA_DIR/vero_subset_nojudge_v3mi_val_small.verl.jsonl}
+export TRAIN_FILES=${TRAIN_FILES:-$COMT_DATA_DIR/vero_subset_nojudge_multi_image_train.verl.jsonl}
+export VAL_FILES=${VAL_FILES:-$COMT_DATA_DIR/vero_subset_nojudge_multi_image_val_small.verl.jsonl}
 export IMAGE_ROOT=${IMAGE_ROOT:-$COMT_DATA_DIR}
 export TRAINER_EXPERIMENT_NAME=$EXP
 CKD=$COMT_OUTPUT_DIR/checkpoints/$EXP

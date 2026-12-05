@@ -22,6 +22,7 @@ Head inventory (hidden = 2560 for Qwen3-VL-4B):
 """
 import json
 import os
+import re
 
 import torch
 import torch.nn as nn
@@ -38,9 +39,9 @@ class SamBranchHeads(nn.Module):
         self.dino_head = nn.Linear(H, D)
         self.gdino_head = nn.Linear(H, D)
         self.gdepth_head = nn.Linear(H, D)
-        g = c["v80_field_grid"]
-        self.dino_field_decoder = FieldReconHead(H, D, g, g, d_model=c["v80_decoder_d_model"], n_layers=c["v80_decoder_layers"])
-        self.gdino_field_decoder = FieldReconHead(H, D, g, g, d_model=c["v80_decoder_d_model"], n_layers=c["v80_decoder_layers"])
+        g = c["field_grid"]
+        self.dino_field_decoder = FieldReconHead(H, D, g, g, d_model=c["decoder_d_model"], n_layers=c["decoder_layers"])
+        self.gdino_field_decoder = FieldReconHead(H, D, g, g, d_model=c["decoder_d_model"], n_layers=c["decoder_layers"])
         self.gdepth_level_head = GdepthLevelRecon(H, [1024] * 4, out_hw=32, tokens_per_level=c["gdepth_tokens_per_level"])
         self.sam_projector = nn.Sequential(nn.Linear(H, H), nn.ReLU(inplace=True), nn.Linear(H, 256), nn.Dropout(0.0))
 
@@ -58,9 +59,16 @@ class CoMTHeads(nn.Module):
             return getattr(super().__getattr__("sam_branch"), name)
 
 
-def load_heads(heads_dir, device="cpu", dtype=torch.float32):
+def read_config(heads_dir):
+    """heads_config.json as a dict. Files written before the release prefix three keys with a version tag
+    (`vNN_field_grid`, `vNN_decoder_d_model`, `vNN_decoder_layers`); the tag is dropped here."""
     with open(os.path.join(heads_dir, "heads_config.json")) as f:
         c = json.load(f)
+    return {re.sub(r"^v\d+_", "", k): v for k, v in c.items()}
+
+
+def load_heads(heads_dir, device="cpu", dtype=torch.float32):
+    c = read_config(heads_dir)
     m = CoMTHeads(c)
     st = os.path.join(heads_dir, "heads.safetensors")
     if os.path.exists(st):

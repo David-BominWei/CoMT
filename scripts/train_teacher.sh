@@ -6,7 +6,7 @@
 #     bash scripts/train_teacher.sh [extra hydra overrides]
 #
 # Config: src/train/rl/configs/vero_teacher.yaml (GSPO + dynamic sampling, KL 0.001, seed 930, 600 steps, save every 10).
-# Data: the Vero-600k no-judge v2 subset (rows that need an LLM judge removed, so no judge server is started).
+# Data: the original Vero-600k no-judge subset (rows that need an LLM judge removed, so no judge server is started).
 # Re-running with the same EXP resumes from the latest checkpoint (trainer.resume_mode=auto).
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -18,8 +18,8 @@ source "$ROOT/scripts/_paths.sh"   # relative paths -> absolute, before any cd
 
 export COMT_RL_ROOT=$ROOT/src/train/rl
 export MODEL_PATH COMT_OUTPUT_DIR
-export TRAIN_FILES=${TRAIN_FILES:-$COMT_DATA_DIR/vero_subset_nojudge_v2_train.verl.jsonl}
-export VAL_FILES=${VAL_FILES:-$COMT_DATA_DIR/vero_subset_nojudge_v2_val_small.verl.jsonl}
+export TRAIN_FILES=${TRAIN_FILES:-$COMT_DATA_DIR/vero_subset_nojudge_train.verl.jsonl}
+export VAL_FILES=${VAL_FILES:-$COMT_DATA_DIR/vero_subset_nojudge_val_small.verl.jsonl}
 export IMAGE_ROOT=${IMAGE_ROOT:-$COMT_DATA_DIR}
 export TRAINER_EXPERIMENT_NAME=${EXP:-vero_teacher}
 export VLLM_USE_V1=1 RAY_DEDUP_LOGS=0 WANDB_MODE=${WANDB_MODE:-offline}

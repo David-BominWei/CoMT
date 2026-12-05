@@ -63,7 +63,15 @@ Renamed after the move (names only; the fork's names carried internal version la
 - `gdepth_head_mode` values `v80_level_recon` -> `level_recon`, `v83_dpt_recon` -> `dpt_recon`
 - environment variable `COMT_V80_DISTINCT_PADS` -> `COMT_GDINO_DISTINCT_PADS`
 - default run names: `comt_v96full_tokinit_seed7` -> `comt_warmup`, `comt_v96full_notok_seed7` -> `pure_warmup`
-- unchanged: the keys of `heads_config.json`, the state-dict names of the heads, and the data file and directory names
+- data written by `scripts/prepare_data.py` and `scripts/build_sft_caches.py`: `comt_v95_depthall.json` -> `comt_sft.json`
+  (dataset name `comt_sft`; the no-token twin `comt_v95_depthall_notok` -> `comt_sft_pure`), `v95_global_gist/` ->
+  `global_gist/`, `v95_depth_field/` -> `depth_field/`, `v80_dino_field/` -> `dino_field/`, and the row field
+  `v49_pointer_tag_idx` -> `pointer_tag_idx`. A data directory prepared earlier needs these renames or a new run of
+  `prepare_data.py`; `comt_dataset.py` stops on a row that still has the old field name. The alias `sam3_prompts_v2`,
+  which no released row has, is gone from the fallback list of prompt fields.
+- keys of `heads_config.json`: `v80_field_grid` -> `field_grid`, `v80_decoder_d_model` / `v80_decoder_layers` ->
+  `decoder_d_model` / `decoder_layers`. `load_heads` still reads a file with the old keys.
+- unchanged: the state-dict names of the heads
 
 What stays in llamafactory, by file (lines added / removed against upstream):
 
