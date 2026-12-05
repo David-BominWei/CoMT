@@ -365,6 +365,9 @@ class CoMTArguments:
             raise ValueError("`sam_dynamic_max_tokens` must be >= `sam_dynamic_min_tokens`.")
         if self.sam_tokens_per_mask < 1:
             raise ValueError("`sam_tokens_per_mask` must be >= 1.")
+        gdepth_head_modes = ("infonce", "reconstruct", "da_native", "level_recon", "dpt_recon", "dual_da_level")
+        if str(self.gdepth_head_mode).strip().lower() not in gdepth_head_modes:
+            raise ValueError(f"Unknown `gdepth_head_mode` {self.gdepth_head_mode!r}: expected one of {gdepth_head_modes}.")
         if bool(getattr(self, "sam_allow_zero_tokens", False)) and not bool(
             getattr(self, "sam_precomputed_masks_required", False)
         ):

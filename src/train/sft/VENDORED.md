@@ -97,6 +97,8 @@ What stays in llamafactory, by file (lines added / removed against upstream):
   `COMT_TEACHERS_DIR` (only used by the DPT gdepth head, off in the paper run), and `sam_branch.py` warns when a DINO or depth
   field file is missing or unreadable (that image's field loss is 0, as before) and when a field directory does not exist.
 - Three `CoMTArguments` defaults that were host paths are now empty strings (the config sets all three).
+- One check was added with the renames: `gdepth_head_mode` must be one of the six modes of `sam_branch.py`. Any other
+  value, including the old spelling `v80_level_recon`, used to select the InfoNCE head silently and is now an error.
 - The other llamafactory files are unchanged, except for the two removals listed above and for `train/tuner.py` and
   `data/loader.py`, whose imports now name `comt_sft`.
 - `configs/comt_sft.yaml` has the keys of the paper run's SFT config that are still options, in the same order with the
