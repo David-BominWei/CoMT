@@ -23,11 +23,11 @@ transformers 5.20.1 / deepspeed 0.19.7 (the single environment of `scripts/setup
 Removed (not used by the CoMT stage; already gone in the fork): `api/`, `chat/`, `webui/`, `eval/`, the `pt`, `rm`, `ppo`,
 `dpo`, `kto` and `mca` trainers, `train/test_utils.py`.
 
-Moved out of llamafactory into `comt_sft`, unchanged apart from import paths:
+Moved out of llamafactory into `comt_sft`:
 
 | from | to |
 |---|---|
-| `train/comt/*.py` (14 modules) | `comt_sft/` |
+| `train/comt/*.py` | `comt_sft/` |
 | `data/comt_dataset.py` | `comt_sft/comt_dataset.py` |
 | `hparams/finetuning_args.py`: `CoMTArguments` (the CoMT hyperparameters) | `comt_sft/args.py`; `FinetuningArguments` still inherits it |
 | the CoMT checks at the end of `FinetuningArguments.__post_init__` | `CoMTArguments._comt_post_init`, called at the same point |
@@ -36,6 +36,22 @@ Moved out of llamafactory into `comt_sft`, unchanged apart from import paths:
 
 Dropped from `train/comt`: `anchor_models.py` (not imported anywhere) and a design note.
 
+Removed from `comt_sft` after the move (code of earlier variants that neither released configuration runs):
+
+- the in-trainer RL step (`rl.py`, `rl_*` options); stage 2 runs in `src/train/rl`
+- the re-injection and extra-forward variants of `CoMTTrainer.compute_loss` (hidden-state re-injection, carrier tokens,
+  the inline teacher, back-projection, the image-blind forward, cross-pass KL) and their helper methods
+- the per-object depth anchor branch (`depth_branch.py`; `anchor_model_id` is `sam3`), the visual token bridge
+  (`visual_token_bridge.py`), code-token prediction (`codebook.py`) and the latent quantizers (`quantizer.py`; the mode
+  was `none`, an identity)
+- 113 options of `CoMTArguments` and their checks, and the 31 keys of `configs/comt_v96.yaml` that set them
+- debug dumps and probes read from the environment (`COMT_V80_DEBUG`, `COMT_V80_DUMP`, `COMT_V80_MEMDUMP`,
+  `COMT_V80_POSPROBE`, `COMT_V80_SLOTABLATE`, `COMT_V80_LOG_SHUFFLE`, `COMT_DUMP_*`, `COMT_CE_PROBE`), the overrides
+  `COMT_V80_LOSSMODE`, `COMT_V80_TARGET`, `COMT_V80_SPATIAL_RESIDUAL`, `COMT_EMA_TEACHER`, `COMT_V70_NO_REINJECT`, and the
+  run-name check (`COMT_SKIP_NAME_CHECK`)
+- in llamafactory: the new-token gradient mask of `train/sft/trainer.py` (option `apply_embed_lr`, off in both released
+  configurations) and the option `sam_prompt_distill_log_scale` of `hparams/finetuning_args.py` (read only by removed code)
+
 What stays in llamafactory, by file (lines added / removed against upstream):
 
 | file | +/- | change |
@@ -43,28 +59,35 @@ What stays in llamafactory, by file (lines added / removed against upstream):
 | `data/loader.py` | +175 / -13 | `stage: comt` loads the json rows into `CoMTDataset`, keeps the SAM prompt columns through preprocessing, validates the precomputed-mask column of the tokenized cache |
 | `data/processor/supervised.py` | +99 | carries the SAM prompt / mask-file / pointer columns into the tokenized rows (packed and unpacked) |
 | `data/data_utils.py`, `data/collator.py`, `data/__init__.py` | +152 | `TorchMapDataset`; `CoMTDataCollatorWith4DAttentionMask` (keeps the CoMT columns in the batch) |
-| `hparams/finetuning_args.py` | +107 | `CoMTArguments` base class; LoRA / full EMA options; think-span CE weight options; the `_comt_post_init` call |
+| `hparams/finetuning_args.py` | +97 | `CoMTArguments` base class; LoRA / full EMA options; think-span CE weight options; the `_comt_post_init` call |
 | `hparams/parser.py` | +9 / -2 | CoMT LoRA runs keep `ddp_find_unused_parameters=True` (heads are active only on some batches) |
 | `model/patcher.py` | +63 / -1 | `COMT_FORCE_NEWTOKEN_INIT=1`: re-init the added-token rows (input and output) at base scale; `infer_dtype` also for training |
 | `model/model_utils/embedding.py` | +21 | initialize added tokens that land in Qwen's pre-padded embedding rows |
 | `model/adapter.py` | +5 | re-tie `lm_head` to the embeddings after a LoRA merge |
 | `train/tuner.py` | +5 / -33 | `stage: comt` -> `comt_sft.run_comt`; the removed trainers dropped |
-| `train/sft/trainer.py`, `train/sft/workflow.py`, `train/trainer_utils.py` | +241 / -3 | think-span weighted CE, EMA callbacks, weight tying before training |
+| `train/sft/trainer.py`, `train/sft/workflow.py`, `train/trainer_utils.py` | +149 / -3 | think-span weighted CE, EMA callbacks, weight tying before training |
 | `train/lora_ema.py`, `train/full_ema.py` | new | LoRA-only and full-parameter EMA callbacks (off in v96) |
 | `launcher.py`, `train/callbacks.py`, `extras/misc.py` | +10 / -3 | refuse more ranks than GPUs; default wandb project; trl version pin |
 
 ## Equivalence with the fork that trained v96
 
-- The 14 moved modules are AST-identical to the originals after resolving imports, except two statements: the
-  Depth Anything checkpoint path now comes from `COMT_TEACHERS_DIR` (only used when the depth anchor or the DPT gdepth
-  head is on; both are off in v96).
-- Added after the move (logging only, losses unchanged): `sam_branch.py` warns when a DINO or depth field file
-  is missing or unreadable (that image's field loss is 0, as before) and when a field directory does not exist.
-- `comt_dataset.py` is byte-identical. `CoMTArguments` keeps every field in order; three defaults that were host paths
-  are now empty strings (the config sets all three). The moved `__post_init__` checks are statement-for-statement the same.
-- The other llamafactory files are unchanged, except `train/tuner.py` and `data/loader.py`, whose imports now name
-  `comt_sft` (AST-identical after resolving imports).
-- `configs/comt_v96.yaml` has the 146 keys of the paper run's SFT config in the same order with the same values; the 7 host paths are empty and set by the launcher, and `deepspeed` points to `configs/ds_z2.json`
+- `comt_sft` is the fork's CoMT stage without the code listed under "Removed from `comt_sft`" above. What was removed
+  is unreachable under `configs/comt_v96.yaml` with the overrides of `scripts/train_comt_stage1_warmup.sh` and of
+  `scripts/train_pure_stage1_warmup.sh`.
+- Checked by running the code before and after the removal on the same inputs: 8 optimizer steps on CPU in fp32, on
+  8 rows that cover every row type, once per released configuration. The loss of every step, the gradient norms and
+  every trained tensor of the model and of the heads are bit-identical. So are the saved files, with two exceptions:
+  `training_args.bin` (it pickles the argument list) and the header of `anchor_supervisor.bin`, whose state-dict
+  metadata no longer names the removed, parameter-free quantizer module. Its 87 tensors are the same, and a file
+  written by either version loads in the other.
+- Two statements differ from the fork in the code that is kept: the Depth Anything checkpoint path comes from
+  `COMT_TEACHERS_DIR` (only used by the DPT gdepth head, off in v96), and `sam_branch.py` warns when a DINO or depth
+  field file is missing or unreadable (that image's field loss is 0, as before) and when a field directory does not exist.
+- Three `CoMTArguments` defaults that were host paths are now empty strings (the config sets all three).
+- The other llamafactory files are unchanged, except for the two removals listed above and for `train/tuner.py` and
+  `data/loader.py`, whose imports now name `comt_sft`.
+- `configs/comt_v96.yaml` has the keys of the paper run's SFT config that are still options, in the same order with the
+  same values; the 7 host paths are empty and set by the launcher, and `deepspeed` points to `configs/ds_z2.json`
   (the same ZeRO-2 file).
 
 ## transformers 5 compatibility (2026-12-04)
