@@ -229,7 +229,7 @@ class TorchMapDataset(Dataset):
         self.batch_size = batch_size
         self.remove_columns = remove_columns
         self.cache = cache
-        self._cache = {}  # 注意：多 worker 下每个 worker 各自一份 cache
+        self._cache = {}  # with several DataLoader workers each worker has its own cache
 
     def __len__(self):
         return len(self.base)
@@ -242,7 +242,7 @@ class TorchMapDataset(Dataset):
         remove_columns: Optional[List[str]] = None,
         cache: bool = False,
     ) -> "TorchMapDataset":
-        # 支持链式 map
+        # maps can be chained
         return TorchMapDataset(
             base=self,
             fn=fn,
@@ -257,7 +257,7 @@ class TorchMapDataset(Dataset):
             return self._cache[idx]
 
         ex = self.base[idx]
-        out = self.fn(ex)  # 单样本处理（fallback）
+        out = self.fn(ex)  # one example at a time
         if isinstance(out, dict):
             out = _drop_columns(out, self.remove_columns)
 
@@ -265,14 +265,14 @@ class TorchMapDataset(Dataset):
             self._cache[idx] = out
         return out
 
-    # ✅ 关键：让 DataLoader 能批量取样时走 batched 路径
+    # lets the DataLoader fetch a batch through the batched path
     def __getitems__(self, indices: List[int]):
-        # 如果你设置 batched=True，就在这里一次性处理一批
+        # with batched=True the whole batch is processed in one call
         if self.batched:
             batch = [self.base[i] for i in indices]
-            out = self.fn(batch)  # 你的 fn 需要支持 list[example] 输入
+            out = self.fn(batch)  # fn must accept a list of examples
 
-            # 约定：fn(batched) 返回 list[dict] 或 dict-of-lists 都行，这里做一下适配
+            # fn may return a list of dicts or a dict of lists; both become a list of dicts
             if isinstance(out, dict):
                 # dict-of-lists -> list[dict]
                 keys = list(out.keys())
@@ -287,8 +287,8 @@ class TorchMapDataset(Dataset):
             if isinstance(out, list):
                 return [_drop_columns(item, self.remove_columns) if isinstance(item, dict) else item for item in out]
 
-            # 其它情况：直接返回，让默认 collate 处理
+            # anything else is returned as is for the default collate
             return out
 
-        # 不 batched 就逐个走 __getitem__
+        # not batched: one __getitem__ per index
         return [self[i] for i in indices]
