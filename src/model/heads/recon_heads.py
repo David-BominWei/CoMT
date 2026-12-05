@@ -1,12 +1,12 @@
-"""v80 grounding-reconstruction heads (compose field_decoder primitives into per-channel losses).
+"""Grounding-reconstruction heads (compose field_decoder primitives into per-channel losses).
 
   dino  : 4 tokens -> LatentFieldDecoder -> reconstruct the SAM-mask-selected object patches of the
           SHARED image DINOv2 field.
   gdino : 4 tokens -> LatentFieldDecoder -> reconstruct the FULL image DINOv2 field.
   gdepth: 4 tokens, token j <-> DepthAnything level j -> dense response map S_j -> upsample+mean ->
-          dense depth D_hat -> L1 (+grad/rank) to teacher depth. Preserves 4 spatial levels (Δ, no collapse).
+          dense depth D_hat -> L1 (+grad/rank) to teacher depth. Preserves 4 spatial levels.
 
-Every head exposes a `.report(...)` = real/shuffled/foreign/constant token-dependence (Δ4).
+Every head exposes a `.report(...)` = real/shuffled/foreign/constant token-dependence.
 All target fields are frozen; only the small decoders/projectors here are trained.
 """
 from __future__ import annotations
@@ -37,7 +37,7 @@ class FieldReconHead(nn.Module):
 class GdepthLevelRecon(nn.Module):
     """4 gdepth tokens, one per DepthAnything level. Token j -> projector_j -> z_j; dense response
     S_j(x,y) = <z_j, F_dep^{(j)}(x,y)>; resize all S_j to a common HxW, mean -> D_hat; supervise vs
-    teacher depth with L1 + gradient-match + sampled ordinal ranking (v63 terms)."""
+    teacher depth with L1 + gradient-match + sampled ordinal ranking."""
     def __init__(self, hidden_size: int, level_dims: list[int], out_hw: int = 32,
                  grad_w: float = 0.5, rank_w: float = 0.25, rank_margin: float = 0.1, rank_tau: float = 0.02,
                  tokens_per_level: int = 1):
@@ -45,12 +45,12 @@ class GdepthLevelRecon(nn.Module):
         self.n = len(level_dims); self.out_hw = int(out_hw)
         # tokens_per_level>1 gives each DepthAnything level several gdepth tokens, so its response map is
         # a sum of that many cosine fields instead of a single rank-1 one. With 1 token per level the
-        # whole depth map is constrained to the mean of 4 rank-1 fields -- the measured capacity limit.
+        # whole depth map is constrained to the mean of 4 rank-1 fields.
         self.tpl = max(1, int(tokens_per_level))
         self.proj = nn.ModuleList([nn.Linear(int(hidden_size), int(d))
                                    for d in level_dims for _ in range(self.tpl)])
         # mean-of-cosines lives in [-1,1] and in practice spans far less, while the teacher depth map is
-        # min-max normalised to [0,1] -- measured pred std came out 1.5x too small, leaving an
+        # min-max normalised to [0,1] -- without a rescale the prediction spans too small a range, leaving an
         # irreducible L1 floor that dilutes the gradient carrying the token<->level correspondence.
         # Two GLOBAL parameters (shared across images, so this cannot degenerate into a per-image
         # affine fit that would remove the task) let the response use the full target range.
@@ -115,11 +115,11 @@ if __name__ == "__main__":
     dl = gd.loss(torch.randn(4, H), levels, torch.rand(32, 32))
     print(f"[GdepthLevelRecon] loss={dl.item():.3f} params={sum(p.numel() for p in gd.parameters())/1e6:.2f}M")
     assert dl.requires_grad
-    print("OK: v80 heads forward + backward-ready.")
+    print("OK: heads forward + backward-ready.")
 
 
 class GdepthDPTRecon(nn.Module):
-    """v83 (CoVT-style): the 4 <gdepth> tokens must reconstruct a REAL depth map through the FROZEN
+    """CoVT-style: the 4 <gdepth> tokens must reconstruct a REAL depth map through the FROZEN
     DepthAnything DPT decoder.
 
     Why this replaces GdepthLevelRecon. That head gave each token a single 1024-d vector z_j and

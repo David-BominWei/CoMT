@@ -1,14 +1,11 @@
-"""Frozen CoMT teachers, reproducing the v80 training targets exactly (the precompute scripts of the SFT caches):
+"""Frozen CoMT teachers, reproducing the SFT training targets exactly:
 
   dino_field(img)        -> [37,37,1024] fp16   DINOv2-reg-L, 518 bicubic, ImageNet norm, last 1369 patch tokens
-                                                 (precompute_dino_field.py / precompute_object_dinos.py:53-64)
   depth_levels(img)      -> [4,37,37,1024] fp16 DepthAnything-V2-L intermediate layers [4,11,17,23], per-patch L2
-                                                 (precompute_gdepth_field.py:34-48)
   depth_map32(img)       -> [32,32] f32         DA-V2-L infer_image(518), per-image min-max (larger = nearer), bilinear
-                                                 (precompute_gdepth_maps.py:47-56)
   sam_masks(img, texts)  -> list of [256,256] uint8 or None per text: SAM3 text prompt on the 256x256-resized image,
-                            best-scoring non-empty mask (comt_precompute_sam3_masks.py:556-612, one mask per object)
-  object_depths(masks, depth) -> rank-normalized median depth per mask, 1 = nearest (precompute_object_depths.py)
+                            best-scoring non-empty mask (one mask per object)
+  object_depths(masks, depth) -> rank-normalized median depth per mask, 1 = nearest
 """
 import os
 

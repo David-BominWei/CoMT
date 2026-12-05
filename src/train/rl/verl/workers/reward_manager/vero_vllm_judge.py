@@ -75,7 +75,7 @@ class VeroVLLMJudgeRewardManager(CoMTJudgeMixin, AbstractRewardManager):
         self.reward_fn_key = reward_fn_key
         self.overlong_buffer_cfg = overlong_buffer_cfg
         self.max_resp_len = max_resp_len
-        # [CoMT baselines, 2026-10-23] R_task = 0.8c + 0.2f - ell_d(L): ONE length term with a per-domain budget
+        # [CoMT baselines] R_task = 0.8c + 0.2f - ell_d(L): ONE length term with a per-domain budget
         # (ell = min(1, (L - B_d)+ / ramp); B_math for the math-like abilities, B_other otherwise) and a flat reward
         # for any response that did not finish cleanly (hit the cap, guard-forced stop, legacy/tool token).
         # When enabled it replaces the DAPO overlong buffer + truncation_penalty pair (both are then ignored).
@@ -230,7 +230,7 @@ class VeroVLLMJudgeRewardManager(CoMTJudgeMixin, AbstractRewardManager):
             "budget_math": float(_cfg_get(cfg, "budget_math", 8192)),
             "ramp": float(_cfg_get(cfg, "ramp", 4096)),
             "unfinished_reward": float(_cfg_get(cfg, "unfinished_reward", -1.0)),
-            "format_bonus": float(_cfg_get(cfg, "format_bonus", 0.0)),   # v2.11: extra weight on f, so R_task = 0.8c + (0.2 + bonus) f - ell
+            "format_bonus": float(_cfg_get(cfg, "format_bonus", 0.0)),   # extra weight on f, so R_task = 0.8c + (0.2 + bonus) f - ell
             "math_abilities": {str(a) for a in list(_cfg_get(cfg, "math_abilities", ["stem", "chart_ocr"]))},
             "log": bool(_cfg_get(cfg, "log", True)),
         }
@@ -974,9 +974,9 @@ class VeroVLLMJudgeRewardManager(CoMTJudgeMixin, AbstractRewardManager):
             )
 
             if self.comt is not None and isinstance(result, dict) and comt_raw.get(i) and (result.get("format") or 0) > 0:
-                # [CoMT v2.9, user 2026-10-23] visual tokens belong in the reasoning: a span or <point> after </think> is a
+                # [CoMT] visual tokens belong in the reasoning: a span or <point> after </think> is a
                 # format failure (f = 0): the answer part is re-scored as 0.8 c, and no grounding reward can follow
-                from comt_rl.grounding_v2 import spans_after_think
+                from comt_rl.grounding_quality import spans_after_think
                 if spans_after_think(comt_raw[i]) > 0:
                     result = dict(result)
                     acc = result.get("accuracy")
@@ -1065,7 +1065,7 @@ class VeroVLLMJudgeRewardManager(CoMTJudgeMixin, AbstractRewardManager):
             if self.comt is not None:
                 comt_format[i] = bool(isinstance(format_reward, (int, float)) and format_reward > 0)
                 comt_vlen[i] = int(valid_response_length)
-                comt_correct[i] = bool(isinstance(accuracy, (int, float)) and accuracy >= float(self.comt.get("correct_threshold", 1.0)))   # v2.19: C_GATE (default strict 1.0)
+                comt_correct[i] = bool(isinstance(accuracy, (int, float)) and accuracy >= float(self.comt.get("correct_threshold", 1.0)))   # correct_threshold (default strict 1.0)
             if self._lp is not None:
                 unfinished = bool(self.max_resp_len and int(valid_response_length) >= int(self.max_resp_len))
                 reward, ell, budget = self._task_reward(score, int(valid_response_length),

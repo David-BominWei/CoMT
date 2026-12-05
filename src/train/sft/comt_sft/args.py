@@ -26,7 +26,7 @@ class CoMTArguments:
         default=0.0,
         metadata={
             "help": (
-                "v86. Weight on the cosine pull of every <|sam_empty|>-closed span's pooled latent "
+                "Weight on the cosine pull of every <|sam_empty|>-closed span's pooled latent "
                 "toward a shared learned null vector. Those spans have no mask, so the decoder loss "
                 "never reaches them; this is their only grounding signal. 0 disables it. NOTE: "
                 "unrelated to `train_on_empty_anchor_tokens_only`, where \"empty\" means the pad "
@@ -81,7 +81,7 @@ class CoMTArguments:
     )
     enable_gist_head: bool = field(
         default=False,
-        metadata={"help": "v50: enable the GLOBAL-gist heads (<gdino>/<gdepth> pads) aligned to precomputed 2x2-pooled DINOv2/depth teachers."},
+        metadata={"help": "enable the GLOBAL-gist heads (<gdino>/<gdepth> pads) aligned to precomputed 2x2-pooled DINOv2/depth teachers."},
     )
     global_gist_dir: str = field(
         default="",  # set in the config
@@ -96,48 +96,48 @@ class CoMTArguments:
     )
     anchor_gist_dino_weight: float = field(
         default=0.0,
-        metadata={"help": "v50: weight of the global <gdino> InfoNCE loss. 0 disables."},
+        metadata={"help": "weight of the global <gdino> InfoNCE loss. 0 disables."},
     )
     anchor_gist_depth_weight: float = field(
         default=0.0,
-        metadata={"help": "v50: weight of the global <gdepth> loss (InfoNCE or v63 reconstruction). 0 disables."},
+        metadata={"help": "weight of the global <gdepth> loss (InfoNCE or reconstruction). 0 disables."},
     )
     gdepth_head_mode: str = field(
         default="infonce",
-        metadata={"help": "global-depth head: 'infonce' (v62 default, DINO-on-depth align) | 'reconstruct' (v63 32x32 recon) | 'da_native' (v64: per-level cross-image InfoNCE to pooled DepthAnything levels)."},
+        metadata={"help": "global-depth head: 'infonce' (default, DINO-on-depth align) | 'reconstruct' (32x32 recon) | 'da_native' (per-level cross-image InfoNCE to pooled DepthAnything levels) | 'level_recon' (per-level dense reconstruction; the setting of configs/comt_sft.yaml) | 'dpt_recon' (frozen DPT decoder) | 'dual_da_level' (da_native + level_recon)."},
     )
-    # --- v64 da_native (DepthAnything-native per-level cross-image InfoNCE; reads `gdepth_da` [4,1024] targets) ---
-    gdepth_da_tau: float = field(default=0.07, metadata={"help": "v64 da_native InfoNCE temperature."})
-    gdepth_da_queue: int = field(default=4096, metadata={"help": "v64 da_native per-level queue size (4 separate level queues)."})
-    gdepth_da_exclude_same_image: bool = field(default=True, metadata={"help": "v64 da_native: mask other occurrences of the SAME image in negatives (false-negative guard)."})
-    # --- v80: rich-target FIELD RECONSTRUCTION from the 4-token bottleneck (replaces pooled/InfoNCE targets) ---
-    v80_field_recon: bool = field(default=False, metadata={"help": "v80: reconstruct the FULL DINOv2 patch field from the 4 dino/gdino tokens via a shallow LatentFieldDecoder (project_v80_design). Overrides the InfoNCE dino/gdino losses when true."})
-    dino_field_dir: str = field(default="", metadata={"help": "v80: dir of per-image full DINOv2 fields (precompute_dino_field.py: <md5>.npz {field[gh,gw,D] fp16, grid}). Shared by dino (mask-selected) + gdino (full)."})
-    v80_decoder_d_model: int = field(default=256, metadata={"help": "v80 LatentFieldDecoder width (keep small — the tokens are the bottleneck)."})
-    v80_decoder_layers: int = field(default=2, metadata={"help": "v80 LatentFieldDecoder cross-attn layers (keep shallow, 1-2)."})
-    dino_field_loss_weight: float = field(default=1.0, metadata={"help": "v80 object (dino) field-recon loss weight."})
-    gdino_field_loss_weight: float = field(default=1.0, metadata={"help": "v80 global (gdino) field-recon loss weight."})
+    # --- da_native (DepthAnything-native per-level cross-image InfoNCE; reads `gdepth_da` [4,1024] targets) ---
+    gdepth_da_tau: float = field(default=0.07, metadata={"help": "da_native InfoNCE temperature."})
+    gdepth_da_queue: int = field(default=4096, metadata={"help": "da_native per-level queue size (4 separate level queues)."})
+    gdepth_da_exclude_same_image: bool = field(default=True, metadata={"help": "da_native: mask other occurrences of the SAME image in negatives (false-negative guard)."})
+    # --- rich-target FIELD RECONSTRUCTION from the 4-token bottleneck (replaces pooled/InfoNCE targets) ---
+    field_recon: bool = field(default=False, metadata={"help": "reconstruct the FULL DINOv2 patch field from the 4 dino/gdino tokens via a shallow LatentFieldDecoder. Overrides the InfoNCE dino/gdino losses when true."})
+    dino_field_dir: str = field(default="", metadata={"help": "dir of per-image full DINOv2 fields (scripts/build_sft_caches.py: <key>.npz {field[gh,gw,D] fp16, grid}). Shared by dino (mask-selected) + gdino (full)."})
+    field_decoder_d_model: int = field(default=256, metadata={"help": "LatentFieldDecoder width (keep small — the tokens are the bottleneck)."})
+    field_decoder_layers: int = field(default=2, metadata={"help": "LatentFieldDecoder cross-attn layers (keep shallow, 1-2)."})
+    dino_field_loss_weight: float = field(default=1.0, metadata={"help": "object (dino) field-recon loss weight."})
+    gdino_field_loss_weight: float = field(default=1.0, metadata={"help": "global (gdino) field-recon loss weight."})
     gdepth_tokens_per_level: int = field(
         default=1,
         metadata={"help": (
-            "v80_level_recon: how many <|gdepth_pad|> tokens feed EACH DepthAnything level. 1 (default) "
-            "= the original rank-1 cosine response per level; 2 needs 8 gdepth pads in the data and makes "
-            "each level's response a sum of two cosine fields, widening the measured 4-token depth channel."
+            "level_recon: how many <|gdepth_pad|> tokens feed EACH DepthAnything level. 1 (default) "
+            "= a rank-1 cosine response per level; 2 needs 8 gdepth pads in the data and makes "
+            "each level's response a sum of two cosine fields, widening the 4-token depth channel."
         )},
     )
-    gdepth_level_loss_weight: float = field(default=1.0, metadata={"help": "v80 gdepth level-wise dense-recon loss weight (gdepth_head_mode='v80_level_recon')."})
-    gdepth_field_dir: str = field(default="", metadata={"help": "v80 level_recon: dir of per-image DENSE per-level DepthAnything fields (precompute_gdepth_field.py: <md5>.npz {field[4,gh,gw,D] fp16, grid, levels}). Required by gdepth_head_mode='v80_level_recon'."})
-    v80_loss_mode: str = field(default="gc_rc", metadata={"help": "v80 gdino field-recon loss rung: rawcos | gc_rc(default, best residcos) | gc_rc_huber | gc_rc_huber_pos | full(+featstd). Uses the mandatory Z-norm stable path either way."})
-    v80_dino_field_recon: bool = field(default=False, metadata={"help": "v80 Δ2: per-object DINO masked-field reconstruction — reconstruct each object's SAM-mask-selected patches of the SHARED DINO field from its 4 <|dino_pad|> hiddens. Needs GPU smoke-test before enabling on a real run."})
-    gdepth_recon_mlp_hidden: int = field(default=512, metadata={"help": "v63 recon head shared-MLP hidden dim."})
-    gdepth_recon_use_conv: bool = field(default=True, metadata={"help": "v63 recon head: 3x3 conv to smooth quadrant seams."})
-    gdepth_rec_weight: float = field(default=1.0, metadata={"help": "v63 recon: Huber weight lambda_rec."})
-    gdepth_grad_weight: float = field(default=0.5, metadata={"help": "v63 recon: gradient-matching weight lambda_grad."})
-    gdepth_rank_weight: float = field(default=0.1, metadata={"help": "v63 recon: ranking weight lambda_rank."})
-    gdepth_huber_delta: float = field(default=0.1, metadata={"help": "v63 recon: Huber delta on [0,1] depth."})
-    gdepth_rank_pairs: int = field(default=1024, metadata={"help": "v63 recon: sampled pixel pairs for ranking."})
-    gdepth_rank_tau: float = field(default=0.03, metadata={"help": "v63 recon: skip ranking pairs with |dt|<tau (ambiguous)."})
-    gdepth_rank_margin: float = field(default=0.0, metadata={"help": "v63 recon: ranking hinge margin."})
+    gdepth_level_loss_weight: float = field(default=1.0, metadata={"help": "gdepth level-wise dense-recon loss weight (gdepth_head_mode='level_recon')."})
+    gdepth_field_dir: str = field(default="", metadata={"help": "level_recon: dir of per-image DENSE per-level DepthAnything fields (scripts/build_sft_caches.py: <key>.npz {field[4,gh,gw,D] fp16, grid, levels}). Required by gdepth_head_mode='level_recon'."})
+    field_loss_mode: str = field(default="gc_rc", metadata={"help": "gdino field-recon loss terms: rawcos | gc_rc (default) | gc_rc_huber | gc_rc_huber_pos | full (+featstd)."})
+    dino_field_recon: bool = field(default=False, metadata={"help": "per-object DINO masked-field reconstruction — reconstruct each object's SAM-mask-selected patches of the SHARED DINO field from its 4 <|dino_pad|> hiddens."})
+    gdepth_recon_mlp_hidden: int = field(default=512, metadata={"help": "recon head shared-MLP hidden dim."})
+    gdepth_recon_use_conv: bool = field(default=True, metadata={"help": "recon head: 3x3 conv to smooth quadrant seams."})
+    gdepth_rec_weight: float = field(default=1.0, metadata={"help": "recon: Huber weight lambda_rec."})
+    gdepth_grad_weight: float = field(default=0.5, metadata={"help": "recon: gradient-matching weight lambda_grad."})
+    gdepth_rank_weight: float = field(default=0.1, metadata={"help": "recon: ranking weight lambda_rank."})
+    gdepth_huber_delta: float = field(default=0.1, metadata={"help": "recon: Huber delta on [0,1] depth."})
+    gdepth_rank_pairs: int = field(default=1024, metadata={"help": "recon: sampled pixel pairs for ranking."})
+    gdepth_rank_tau: float = field(default=0.03, metadata={"help": "recon: skip ranking pairs with |dt|<tau (ambiguous)."})
+    gdepth_rank_margin: float = field(default=0.0, metadata={"help": "recon: ranking hinge margin."})
     dino_feature_dim: int = field(
         default=1024,
         metadata={"help": "DINOv2 teacher feature dim (ViT-L/14 = 1024, ViT-g/14 = 1536)."},
@@ -166,7 +166,7 @@ class CoMTArguments:
         default=False,
         metadata={
             "help": (
-                "v49 pointer-reference head: dot-product between each <point> token's hidden "
+                "pointer-reference head: dot-product between each <point> token's hidden "
                 "state and prior SAM anchor span hiddens, CE-supervised by v49_pointer_tag_idx."
             )
         },
@@ -183,7 +183,7 @@ class CoMTArguments:
         default=False,
         metadata={
             "help": (
-                "v70_fixed: replace the PointerHead classification with a PointerProjector that "
+                "replace the PointerHead classification with a PointerProjector that "
                 "regresses each <point> hidden -> its target SAM span's MEAN pad hidden (cosine, "
                 "detached teacher). Teacher-forced single <point> token, no <point_pad> carriers, "
                 "no re-injection. Requires enable_pointer_head=true (gates pointer_targets)."
@@ -196,13 +196,13 @@ class CoMTArguments:
     )
     pointer_token: str = field(
         default="<point>",
-        metadata={"help": "Literal pointer token (must be in add_tokens for v49 data)."},
+        metadata={"help": "Literal pointer token (must be in add_tokens)."},
     )
     enable_bottleneck_mask: bool = field(
         default=False,
         metadata={
             "help": (
-                "v50 hard attention-topology bottleneck: build a 4D additive mask so reasoning/answer TEXT "
+                "hard attention-topology bottleneck: build a 4D additive mask so reasoning/answer TEXT "
                 "tokens CANNOT attend to raw image tokens — only the gist (<gdino>/<gdepth>) and glimpse "
                 "(sam/dino/depth pad) tokens may read the image. Grounding causal by construction. Requires "
                 "SDPA/eager attention (not flash)."
@@ -215,7 +215,7 @@ class CoMTArguments:
     )
     bottleneck_prob: float = field(
         default=1.0,
-        metadata={"help": "v73: fraction of samples (per batch, Bernoulli) that get the bottleneck mask; the rest get plain causal (full image attention). 1.0 = all samples (v50 behavior); 0.5 = half bottlenecked / half normal."},
+        metadata={"help": "fraction of samples (per batch, Bernoulli) that get the bottleneck mask; the rest get plain causal (full image attention). 1.0 = all samples; 0.5 = half bottlenecked / half normal."},
     )
     sam3_max_masks_per_object: int = field(
         default=8,

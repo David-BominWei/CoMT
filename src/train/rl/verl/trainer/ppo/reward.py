@@ -191,7 +191,7 @@ def compute_reward(data: DataProto, reward_fn: AbstractRewardManager) -> tuple[t
         reward_tensor = reward_result["reward_tensor"]
         reward_extra_infos_dict = reward_result.get("reward_extra_info", {})
     except Exception as e:
-        if "[comt]" in str(e) and "svc_strict" in str(e):   # v2.21: the judge's strict grounding-service abort must reach the trainer
+        if "[comt]" in str(e) and "svc_strict" in str(e):   # the judge's strict grounding-service abort must reach the trainer
             raise                                             # unchanged (no fallback call that would re-run the judge and the service)
         print(f"Error in reward_fn: {e}")
         reward_tensor = reward_fn(data)

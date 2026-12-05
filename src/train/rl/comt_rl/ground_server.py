@@ -1,16 +1,19 @@
 """CoMT grounding service for RL: object-phrase extraction (gpt-4o-mini) + SAM3 instance masks + assignment.
 
   CUDA_VISIBLE_DEVICES=<gpu> python -m comt_rl.ground_server --port 52001 --cache /path/to/mask_cache
-POST /analyze {"items": [{"key", "text", "image", "images"?, "question"?}], "targets": bool, "version": 1|2}
+POST /analyze {"items": [{"key", "text", "image", "images"?, "question"?}], "targets": bool, "version": 1|2,
+               "count_aware": bool}
      ->  {"results": [{"phrases", "dup", "grounded", "mask_path", "target_path"}]}
   * text: raw rollout text (with span tokens); image: absolute image path; key: unique id for the mask file
   * mask_path: npz with masks [n_sam,256,256] uint8 (zeros where ungrounded), valid [n_sam] bool, dup [n_sam] bool —
     object_depths [n_sam] (rank-normalized among grounded objects, 1 = nearest) -- the per-<sam>-span targets for
     the CoMT per-object losses, in text order (k-th <sam> span <-> k-th mask).
-    v2 also saves every SAM3 candidate instance: cand_masks [M,256,256] uint8, cand_idx [n_sam,MAX_INST] int16
+    version 2 also saves every SAM3 candidate instance: cand_masks [M,256,256] uint8, cand_idx [n_sam,MAX_INST] int16
     (indices into cand_masks for the k-th span's phrase, -1 padded), cand_depth [M] (rank-normalized, 1 = nearest);
     the actor matches each span to the candidate its own decoded mask overlaps (comt_rl.actor_aux).
-  * target_path (only with "targets": true): per-image npz (cached by md5 of the image path) with the v80 global
+  * count_aware (version 2 only): the extraction also returns the count targets and the <point> references, and the
+    target coverage is count-aware (comt_rl.grounding_quality).
+  * target_path (only with "targets": true): per-image npz (cached by md5 of the image path) with the global
     targets: field [37,37,1024] DINOv2, levels [4,37,37,1024] DepthAnything, depth32 [32,32].
 """
 import gc
@@ -45,7 +48,7 @@ from pydantic import BaseModel
 
 from comt_rl.grounding import assign_masks  # noqa: E402
 from comt_rl.phrases import build_prompt, parse_answer  # noqa: E402
-from comt_rl import grounding_v2 as G2  # noqa: E402
+from comt_rl import grounding_quality as GQ  # noqa: E402
 from comt_rl.teachers import CoMTTeachers  # noqa: E402
 
 
@@ -72,8 +75,8 @@ class Item(BaseModel):
 class Req(BaseModel):
     items: list[Item]
     targets: bool = False
-    version: int = 1      # 2: grounding-quality reward features (comt_rl.grounding_v2)
-    v24: bool = False     # version 2 only: extraction (pointer markers, count targets) + count-aware coverage
+    version: int = 1      # 2: grounding-quality reward features (comt_rl.grounding_quality)
+    count_aware: bool = False     # version 2 only: extraction (pointer markers, count targets) + count-aware coverage
 
 
 HEAL_MIB = int(os.environ.get("GROUND_HEAL_MIB", "3072"))   # restart threshold on the server's own GPU memory after offload
@@ -125,7 +128,7 @@ def span_image_cues_cf(text, n, n_img):
     near = span_image_cues(text, n)
     out, last, cursor = [], None, 0
     for k, pos in enumerate(starts[:n]):
-        c = G2.image_cue(text, cursor, pos, n_img)
+        c = GQ.image_cue(text, cursor, pos, n_img)
         if c is not None:
             last = c
         cursor = pos
@@ -150,7 +153,7 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
     os.makedirs(tdir, exist_ok=True)
 
     def image_targets(img_path, img):
-        """per-image v80 global targets, cached on disk; returns the npz path."""
+        """per-image global targets, cached on disk; returns the npz path."""
         path = os.path.join(tdir, hashlib.md5(img_path.encode()).hexdigest()[:16] + ".npz")
         if os.path.exists(path):
             return path
@@ -178,20 +181,20 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
                 continue
         return [None] * n
 
-    def extract_v2(question, text, v24=False):
+    def extract_quality(question, text, count_aware=False):
         """-> (targets, spans, extra); extra: count_targets, pt_new, n_pt"""
-        if v24:
-            prompt, n, n_pt = G2.build_prompt_v24(question, text)
-            parse = lambda a: G2.parse_answer_v24(a, n, n_pt)
+        if count_aware:
+            prompt, n, n_pt = GQ.build_prompt_count_aware(question, text)
+            parse = lambda a: GQ.parse_answer_count_aware(a, n, n_pt)
         else:
-            prompt, n = G2.build_prompt(question, text)
-            parse = lambda a: (*G2.parse_answer(a, n), {})
+            prompt, n = GQ.build_prompt(question, text)
+            parse = lambda a: (*GQ.parse_answer(a, n), {})
         if prompt is None:
             return [], [], {}
         for _ in range(4):
             try:
                 # 1000 tokens truncated the JSON at >=19 spans -> every phrase None -> every span "ungrounded"
-                r = client.chat.completions.create(model=model, temperature=0, max_tokens=3000 if v24 else 2000,
+                r = client.chat.completions.create(model=model, temperature=0, max_tokens=3000 if count_aware else 2000,
                                                    response_format={"type": "json_object"},
                                                    messages=[{"role": "user", "content": prompt}])
                 return parse(r.choices[0].message.content)
@@ -320,7 +323,7 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
 
     def _analyze_full(req):
         if req.version == 2:
-            ext = list(pool.map(lambda it: extract_v2(it.question, it.text, req.v24), req.items))
+            ext = list(pool.map(lambda it: extract_quality(it.question, it.text, req.count_aware), req.items))
             phrases = [[sp["phrase"] for sp in e[1]] for e in ext]
             # an absence claim ("I find <empty>, there is no dog") often gets no phrase from the extractor; SAM3 must
             # still search SOMETHING to confirm or refute it, so fall back to the span's target / category
@@ -373,7 +376,7 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
                         all_ph = sorted({p for i in ids for p in phrases[i] if p} |
                                         ({t for i in ids for t in v2ext[i][0]} if v2 else set()) |
                                         {c for i in ids for c in cats[i] if c})
-                        cands = dict(zip(all_ph, teachers.sam_candidates(img, all_ph, max_per_text=G2.MAX_INST if v2 else 8,
+                        cands = dict(zip(all_ph, teachers.sam_candidates(img, all_ph, max_per_text=GQ.MAX_INST if v2 else 8,
                                                                          with_scores=v2)))
                         for i, k in need:
                             cands_ik[(i, k)] = [(cands.get(p, []) if p else []) or
@@ -387,7 +390,7 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
                         low_ph = sorted({p for i in ids for p in phrases[i] if p and not cands.get(p)})
                         if low_ph:
                             try:
-                                low = dict(zip(low_ph, teachers.sam_candidates(img, low_ph, max_per_text=4, threshold=G2.EMPTY_LOW_CONF, with_scores=True)))
+                                low = dict(zip(low_ph, teachers.sam_candidates(img, low_ph, max_per_text=4, threshold=GQ.EMPTY_LOW_CONF, with_scores=True)))
                             finally:
                                 teachers.sam_proc.confidence_threshold = 0.5      # restore SAM3's normal confidence for everything else
                             for i, k in need:
@@ -414,7 +417,7 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
                     results[i].update(feats=[{"grounded": False, "dup": False, "target": sp.get("target"), "p": sp.get("p", 0.0),
                                               "area": 0.0, "s": 0.0, "h": 0.0, "image": -1} for sp in v2ext[i][1]],
                                       tgt=0.0, red=0.0, targets=v2ext[i][0], target_n={})
-                    if req.v24:
+                    if req.count_aware:
                         results[i].update(cov=0.0, pt_new=v2ext[i][2].get("pt_new", 0),
                                           count_targets=v2ext[i][2].get("count_targets", []), expect={}, pt_refs=v2ext[i][2].get("pt_refs", []))
                 continue
@@ -423,7 +426,7 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
             per_img = {}
             for k in have:
                 if v2:
-                    mk_, sk_, dk_ = G2.assign_scored(ph, cands_ik[(i, k)], wheres)
+                    mk_, sk_, dk_ = GQ.assign_scored(ph, cands_ik[(i, k)], wheres)
                 else:
                     mk_, dk_ = assign_masks(ph, cands_ik[(i, k)]); sk_ = [1.0] * n
                 per_img[k] = (mk_, sk_, dk_)
@@ -459,7 +462,7 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
                     if not sel:
                         continue
                     ph_k = [ph[j] if j in sel else None for j in range(n)]
-                    mk_, sk_, dk_ = G2.assign_scored(ph_k, cands_ik[(i, k)], wheres)
+                    mk_, sk_, dk_ = GQ.assign_scored(ph_k, cands_ik[(i, k)], wheres)
                     for j in sel:
                         masks[j], scores[j], dup[j], span_image[j] = mk_[j], sk_[j], dk_[j], k
                 cues = [None] * n
@@ -491,7 +494,7 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
             cands_span = [cands_ik.get((i, span_image[j] if span_image[j] >= 0 else have[0]), [[]] * n)[j] for j in range(n)]
             feats, tgt, red = None, 0.0, 0.0
             if v2:
-                feats, tgt, red = G2.features_multi(v2ext[i][1], masks, scores, dup, span_image, {k: tinst_ik.get((i, k), {}) for k in have})
+                feats, tgt, red = GQ.features_multi(v2ext[i][1], masks, scores, dup, span_image, {k: tinst_ik.get((i, k), {}) for k in have})
             arr = np.stack([m if m is not None else np.zeros((256, 256), np.uint8) for m in masks])
             good = [j for j, (m, d) in enumerate(zip(masks, dup)) if m is not None and not d]
             od = np.zeros(len(masks), np.float32)
@@ -501,10 +504,10 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
                     od[gk] = CoMTTeachers.object_depths([masks[j] for j in gk], dense)
             extra = {}
             if v2:   # all candidates per span (from the span's image), for the actor's decoded-mask matching
-                uniq, cidx = {}, np.full((n, G2.MAX_INST), -1, np.int16)
+                uniq, cidx = {}, np.full((n, GQ.MAX_INST), -1, np.int16)
                 for j, cl in enumerate(cands_span):
                     ki = span_image[j] if span_image[j] >= 0 else have[0]
-                    for t, (m, _) in enumerate(cl[:G2.MAX_INST]):
+                    for t, (m, _) in enumerate(cl[:GQ.MAX_INST]):
                         cidx[j, t] = uniq.setdefault(id(m), (len(uniq), m, ki))[0]
                 ul = sorted(uniq.values(), key=lambda x: x[0]); cm = [m for _, m, _ in ul]
                 cd = np.zeros(len(cm), np.float32)
@@ -530,13 +533,13 @@ def make_app(cache_dir, model="gpt-4o-mini", workers=32, targets=False, offload=
                 results[i].update(feats=feats, tgt=tgt, red=red, targets=v2ext[i][0], target_n=target_n,
                                   categories=[sp.get("category") for sp in v2ext[i][1]],
                                   wheres=[sp.get("where") for sp in v2ext[i][1]], via_category=[])
-                if req.v24:
+                if req.count_aware:
                     ct = v2ext[i][2].get("count_targets", [])
                     tinst_union = {}
                     for k in have:
                         for t, ms in tinst_ik.get((i, k), {}).items():
                             tinst_union.setdefault(t, []).extend(ms)
-                    cov, expect = G2.coverage_v24(feats, masks, tinst_union, ct)
+                    cov, expect = GQ.coverage_count_aware(feats, masks, tinst_union, ct)
                     results[i].update(cov=cov, pt_new=v2ext[i][2].get("pt_new", 0), count_targets=ct, expect=expect,
                                       pt_refs=v2ext[i][2].get("pt_refs", []))
         # per-item status. An item is "error" when its extractor exhausted its retries or any of its images failed at
@@ -574,7 +577,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=52001)
     ap.add_argument("--cache", required=True)
-    ap.add_argument("--targets", action="store_true", help="also load DINOv2 + DepthAnything for the v80 targets (run B)")
+    ap.add_argument("--targets", action="store_true", help="also load DINOv2 + DepthAnything for the head targets")
     ap.add_argument("--offload", action="store_true", help="keep the teachers on CPU between requests (GPU shared with RL)")
     ap.add_argument("--noun-fallback", action="store_true", help="v2: retry a span's category when its phrase finds nothing")
     ap.add_argument("--mi-assign", choices=["legacy", "bind"], default="legacy", help="multi-image span assignment (see make_app)")

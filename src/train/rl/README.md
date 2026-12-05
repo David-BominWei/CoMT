@@ -12,7 +12,7 @@ RL trainer for CoMT and for the Vero-I teacher: a verl fork (from zlab-princeton
 ## Stage order and handoff
 
 ```
-SFT checkpoint-400  --export --sft-checkpoint-->  policy + heads  --PHASE=rl1 (100 steps)-->  <out>/checkpoints/COMTV96_opd_tokadv_from_ck400/global_step_100
+SFT checkpoint-400  --export --sft-checkpoint-->  policy + heads  --PHASE=rl1 (100 steps)-->  <out>/checkpoints/comt_rl1/global_step_100
                                                                    --export --rl-step --template <rl1 policy>-->  policy + heads  --PHASE=rl2 (50 steps)-->  best (cumulative step 150)
 Qwen3-VL-4B-Instruct  --train_teacher.sh (step 250)-->  COMT_OPD_TEACHER for both RL phases
 ```
@@ -25,7 +25,7 @@ processor files are taken from `--template` (the previous stage's policy).
 
 ## Sampling under the span guard
 
-The span guard (`comt_rl.guard_v94`) constrains rollout sampling: span interiors are forced, a SAM span closes only on
+The span guard (`comt_rl.span_guard`) constrains rollout sampling: span interiors are forced, a SAM span closes only on
 `<|sam_end|>` or `<|sam_empty|>`, and some tokens are banned outside spans (new spans past the cap, `<point>` past its
 budget, EOS right after a span closes). With `comt.guard_renorm` (on in `configs/comt_base.yaml`) the actor replays the
 guard on each sampled response (`comt_rl.guard_rules`) and scores every token under the same constraints, so the old

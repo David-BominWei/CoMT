@@ -6,7 +6,7 @@
 # REASONING_PARSER (default qwen3) moves the <think> block out of `content`, so VLMEvalKit scores only the answer.
 # REASONING_PARSER="" disables it (CoMT and Instruct models: the eval client then strips everything up to the
 # last </think> itself, and an unclosed <think> counts as no answer).
-# EXTRA_SERVE_ARGS: e.g. "--logits-processors comt_rl.guard_v94:CoMTSpanGuardV94" (the span guard, as in RL rollouts).
+# EXTRA_SERVE_ARGS: e.g. "--logits-processors comt_rl.span_guard:CoMTSpanGuard" (the span guard, as in RL rollouts).
 # Images are served at native resolution.
 set -e
 MODEL=${1:?model dir}; GPUS=${2:-0,1,2,3,4,5,6,7}; BASE_PORT=${3:-8100}

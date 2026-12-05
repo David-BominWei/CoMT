@@ -1,25 +1,13 @@
-"""Grounding reward reward grounding QUALITY, not quantity.
+"""Grounding reward (the visual reward): it scores the quality of the grounded objects, not their number.
 
-v1 paid +0.10 * min(#distinct SAM3-findable objects, 3)/3; RL learned to ground large, salient, easy objects (people,
-floors, fridges) instead of the asked-about ones (share of object spans on the counted target fell 0.19 -> 0.07), and
-CV-Bench counting dropped. extraction (one gpt-4o-mini call per response): the question's explicit target entities, and per <sam> span its
+  extraction (one gpt-4o-mini call per response): the question's explicit target entities, and per <sam> span its
       phrase, whether it is an instance of an explicit target, and a soft relevance score p in [0,1]
       (how useful the object is as visual evidence for answering; NOT used as a gate)
-  per grounded span k (instance-aware SAM3 assignment as in v1):
+  per grounded span k (instance-aware SAM3 assignment):
       s_k  spatial specificity: 1 for mask area <= 10% of the image, linear to 0 at >= 50%
       h_k  detectability normalization: 1 - 0.2 * SAM3 confidence (range 0.8-1.0: no strong pull to uncertain detections)
-  loc  = (1/N) sum_k s_k h_k (0.5 + 0.5 p_k)     localization quality of every grounded object, softly downweighted
-                                                 (never zeroed) for low-relevance spans
-  tgt  = explicit-target instance coverage       per question target t SAM3 can find (N_t instances, <= 10):
-                                                 min(1, #grounded spans matching an instance of t / N_t), averaged;
-                                                 0 when no explicit target is findable (no bonus, no penalty)
-  rel  = (1/N) sum_k p_k                         soft relevance bonus (grounded spans only)
-  red  = 1/(M(M-1)) sum_{i!=j} IoU(M_i, M_j)     mean pairwise IoU over the M distinct grounded masks (0 if M < 2);
-                                                 a small mask inside a big one has low IoU -> little penalty
-  reward = correct * [W_GDINO*gdino + (non-math: W_GDEPTH*gdepth + W_LOC*loc + W_TGT*tgt + W_REL*rel)]
-           - W_RED*red - W_DUP*n_dup - W_UNGROUNDED*n_ungrounded
-  (N = number of <sam> spans; same-instance duplicates keep the explicit W_DUP penalty and are excluded from red;
-   positive part paid only for a correct answer, penalties always; nothing depends on grounding order)
+  reward: R_ground = R_gdino + c (R_depth + R_local) - R_pen, defined in the comment blocks below and computed by
+      quality_reward
 """
 import json
 import re
@@ -35,17 +23,17 @@ LAM_Q, LAM_E, LAM_T = 0.06, 0.04, 0.06   # object quality, bounded exploration b
 REL_MIN = 0.5                            # an object counts as "relevant" for the exploration bonus if Rel >= REL_MIN
 W_EXTRA_GLOBAL = 0.02        # per gdino/gdepth span beyond one per image 
 # R_ground = R_gdino + c (R_depth + R_local) - R_penalize.
-#   R_gdino = LAM_G * g_gdino * [RHO_MIN + (1-RHO_MIN) c kappa_g]   presence floor on every finished response (thesis anchor); the
+#   R_gdino = LAM_G * g_gdino * [RHO_MIN + (1-RHO_MIN) c kappa_g]   presence floor on every finished response; the
 #            reconstruction top-up only when the answer is correct 
 #   R_depth = LAM_D * g_gdepth * [RHO_MIN + (1-RHO_MIN) kappa_d]   natural-image domains only, gated by correctness
 #   kappa = clip((q - q_lo)/(q_hi - q_lo), 0, 1) is the decode-and-verify quality of the block (actor heads vs the teacher:
 #   gdino = residual cosine of the reconstructed DINOv2 field, depth = Pearson r of the reconstructed 32x32 depth map).
-#   reward_v2 pays the emission floor (RHO_MIN part); the trainer adds the quality top-up after the old-log-prob pass
-#   (ray_trainer._comt_quality_topup), because the judge sees text only.
+#   quality_reward pays the emission floor (RHO_MIN part); the trainer adds the quality top-up after the old-log-prob pass
+#   (CoMTTrainerMixin._comt_quality_topup), because the judge sees text only.
 LAM_G = 0.10
 LAM_D = 0.10
 RHO_MIN = 0.8                # decode quality is a small top-up (20%); presence/relation to the question is the bulk
-Q_G = (0.0, 0.8)             # residual-cosine thresholds: floor-only at <= 0, full gdino top-up at >= 0.8; the top-up is paid for CORRECT answers only (user 05:05)
+Q_G = (0.0, 0.8)             # residual-cosine thresholds: floor-only at <= 0, full gdino top-up at >= 0.8; the top-up is paid for CORRECT answers only
 Q_D = (0.5, 0.9)             # depth-map Pearson r thresholds
 # local tokens = SAM object spans, <|sam_empty|> absence claims, <point> markers: 
 #   R_local = LAM_L * s * [RHO_MIN + (1-RHO_MIN) kappa_loc],  s = 0.5 (Q + C)   (natural domains, gated by correctness)
@@ -63,7 +51,7 @@ J_CAP = 10                   # up to -0.50 vs at most +0.35 credit; a response t
 EMPTY_BAD_UNITS = 1          # a false absence claim and a hallucinated object span are the same kind of error (merged into X)
 LAM_PT = 0.02                # credit for a <point> that re-mentions a grounded QUESTION-TARGET object (natural, under c), at most PT_CAP
 PT_CAP = 1
-Q_MASK = (0.2, 0.8)          # decoded-mask IoU (ck300 median 0.25 -> 0.08; room to improve)
+Q_MASK = (0.2, 0.8)          # decoded-mask IoU thresholds
 Q_DOBJ = (0.0, 0.8)          # per-object residual cosine, same scale as Q_G
 Q_EMPTY = (0.5, 0.9)
 EMPTY_LOW_CONF = 0.3         # the service's low-confidence pass; evidence per span = found (>= 0.5) / unsure (0.3 only) / none
@@ -76,7 +64,7 @@ EMPTY_LOW_CONF = 0.3         # the service's low-confidence pass; evidence per s
 H_RANGE = 0.2          # detectability normalization h in [0.8, 1.0]: removes the easy-object edge without favoring uncertain detections
 AREA_LO, AREA_HI = 0.10, 0.50
 MAX_INST = 10
-# Opt-in rules (reward_v2 kwargs, default off; launcher BIND_GLOBAL / DUP_FREE / EMPTY_NOPHRASE):
+# Opt-in rules (quality_reward kwargs, default off; set with the same keys under reward_kwargs.comt_grounding):
 #   bind_global   a gdino / gdepth block counts toward g_gdino / g_gdepth only when it is BOUND to a distinct image: the first
 #                 block of a kind binds to image 0 unless an image cue ("Image 2", "second image", "right image") sits in the
 #                 IMG_CUE_WINDOW chars before it; every later block needs a cue naming an image no earlier block of that kind
@@ -92,7 +80,7 @@ IMG_CUE_RE = re.compile(r"(?:(first|second|third|fourth|1st|2nd|3rd|4th)\s+(?:im
                         r"|(?:(left|right)\s+(?:image|picture|photo|frame))", re.I)
 IMG_ORD = {"first": 0, "1st": 0, "second": 1, "2nd": 1, "third": 2, "3rd": 2, "fourth": 3, "4th": 3, "left": 0, "right": 1}
 IMG_CUE_WINDOW = 80
-# More opt-in rules (reward_v2 kwargs, default off):
+# More opt-in rules (quality_reward kwargs, default off):
 #   zero_gt_contra  single-image counting prompt whose ground truth is 0: an object span linked to a question target is a
 #                   contradiction whatever SAM3 says (SAM3 tends to segment the nearest look-alike). The span gets no credit
 #                   and is priced as ungrounded (one junk unit). The ground truth decides, because a text-only rule misfires
@@ -180,10 +168,10 @@ def parse_answer(ans, n):
 # A policy may ground one instance and mark the rest with <point> (whose SFT meaning is "re-mention an object
 # grounded by an earlier <sam> span"). The extractor is shown the points as [PTj] and asked, per target, whether
 # the question concerns every instance (counting, "each", "all", comparing numbers) or one specific referent.
-COUNT_CAP = 6        # the RL guard allows 20 spans: 2 global + a <sam>/<dino> pair per object leaves room for ~9
+COUNT_CAP = 6        # a count target needs at most this many grounded instances
 PT_RE = re.compile(r"<point>.*?<point_end>", re.S)
 
-PROMPT_V24 = PROMPT[:PROMPT.index("Return JSON with:")].replace(
+PROMPT_COUNT_AWARE = PROMPT[:PROMPT.index("Return JSON with:")].replace(
     "is where it grounded ONE specific object or region of the image.",
     "is where it grounded ONE specific object or region of the image (a segmentation of that object). Each marker "
     "[PT1], [PT2], ... is a pointer: it should re-mention an object already grounded by an earlier [OBJ] marker.") + \
@@ -196,7 +184,7 @@ it re-mentions, or null if it marks an object that no [OBJ] marker grounded>}}.
 JSON only.""")
 
 
-def mark_v24(text):
+def mark_count_aware(text):
     """sam spans -> [OBJk], <point>..<point_end> -> [PTj], other span tokens dropped. -> (marked, n_obj, n_pt)"""
     n = [0, 0]
 
@@ -214,17 +202,17 @@ def mark_v24(text):
     return PT_RE.sub(pt, t), n[0], n[1]
 
 
-def build_prompt_v24(question, text, max_chars=6000):
-    marked, n, n_pt = mark_v24(text)
+def build_prompt_count_aware(question, text, max_chars=6000):
+    marked, n, n_pt = mark_count_aware(text)
     if n + n_pt == 0:
         return None, 0, 0
     if len(marked) > max_chars:
         first = min(i for i in (marked.find("[OBJ1]"), marked.find("[PT1]")) if i >= 0)
         marked = marked[max(0, first - 1500): max(0, first - 1500) + max_chars]
-    return PROMPT_V24.format(question=(question or "")[:1500], text=marked), n, n_pt
+    return PROMPT_COUNT_AWARE.format(question=(question or "")[:1500], text=marked), n, n_pt
 
 
-def parse_answer_v24(ans, n, n_pt):
+def parse_answer_count_aware(ans, n, n_pt):
     """-> targets, spans (as parse_answer), extra {count_targets, pt_new, n_pt}; pt_new = pointers that re-mention no
     grounded object (ref null / out of range). An extractor failure gives pt_new 0 (no penalty)."""
     targets, spans = parse_answer(ans, n)
@@ -254,7 +242,7 @@ def parse_answer_v24(ans, n, n_pt):
     return targets, spans, extra
 
 
-def coverage_v24(feats, masks, target_insts, count_targets):
+def coverage_count_aware(feats, masks, target_insts, count_targets):
     """Count-aware coverage, averaged over the question's targets SAM3 can find: a count target needs
     E = min(N, COUNT_CAP) of its N instances grounded, any other target one. -> (cov, expected {target: E})"""
     covs, expect = [], {}
@@ -291,9 +279,7 @@ def _where_dist(mask, where):
 def assign_scored(phrases, candidates, wheres=None):
     """Instance-aware assignment over scored candidates [(mask, score)] -> masks, scores, dup flags (text order).
     Spans whose text gives a location (wheres[k], see WHERE) are assigned first, each to the free candidate whose
-    centroid is nearest that location; the remaining spans then take the free candidates in SAM3 confidence order
-    (v1 behaviour). Before this, every span took candidates in confidence order, so the 2nd "child" span got SAM3's
-    2nd most confident child whatever child the text described."""
+    centroid is nearest that location; the remaining spans then take the free candidates in SAM3 confidence order."""
     n = len(phrases)
     wheres = list(wheres or []) + [None] * n
     assigned, masks, scores, dup = [], [None] * n, [0.0] * n, [False] * n
@@ -508,7 +494,7 @@ def blind_source_ok(data_source):
     return not (data_source and BLIND_EXCLUDE_RE.search(str(data_source)))
 
 
-def reward_v2(text, domain, res, format_ok, correct, n_img=1, lam_e=LAM_E, explore_always=False, lam_d=LAM_D,
+def quality_reward(text, domain, res, format_ok, correct, n_img=1, lam_e=LAM_E, explore_always=False, lam_d=LAM_D,
               explore_cap=1, explore_step=0.5, lam_p=0.0, point_free=2, point_cap=3, lam_c=0.0, lam_pn=0.0, pn_cap=3,
               lam_empty=0.0, lam_empty_bad=0.0, empty_cap=1, empty_bad_cap=3, lam_g=LAM_G, rho_min=RHO_MIN,
               lam_l=LAM_L, lam_j=LAM_J, j_cap=J_CAP, gt=None, bind_global=False, dup_free=0, empty_nophrase=False,
@@ -551,7 +537,7 @@ def reward_v2(text, domain, res, format_ok, correct, n_img=1, lam_e=LAM_E, explo
             hit = tnorm.get(ph) or next((t for n_, t in tnorm.items() if n_ and (n_ in ph.split() or ph.endswith(" " + n_))), None)
             if hit is not None:
                 f["target"] = hit
-    # v94: spans closed by <|sam_empty|> are absence claims, scored separately (k-th flag <-> k-th span <-> k-th feat)
+    # spans closed by <|sam_empty|> are absence claims, scored separately (k-th flag <-> k-th span <-> k-th feat)
     empties = {k for k, e in enumerate(sam_empty_flags(text)) if e}
     phrases = res.get("phrases") or []
     found = lambda k: k < len(feats) and bool(feats[k]["grounded"] or feats[k]["dup"])          # SAM3 at its normal confidence
@@ -652,7 +638,7 @@ def reward_v2(text, domain, res, format_ok, correct, n_img=1, lam_e=LAM_E, explo
     #     contradicted claims X, duplicate instances, pointers that re-mention nothing grounded, global blocks beyond one per image
     J = (n_ungrounded + EMPTY_BAD_UNITS * n_empty_bad) + (0 if sam_split else n_dup_pen) + n_pt_wrong_priced + n_extra + n_empty_nophrase + first_miss   # duplicates move to the token level under sam_split
     r_pen = lam_j * min(J, j_cap)
-    if not format_ok:            # format_ok now means "finished cleanly" (no forced stop / legacy token); the judge scores
+    if not format_ok:            # format_ok means "finished cleanly" (no forced stop / legacy token); the judge scores
         info.update({"r_pen": r_pen, "n_junk": float(J), "grounding_reward": -r_pen})   # those -1.5 itself, this branch is a guard
         return -r_pen, info
     count_n = _gt_count(gt) if (correct and domain == "counting_grounding_search") else None
@@ -661,7 +647,7 @@ def reward_v2(text, domain, res, format_ok, correct, n_img=1, lam_e=LAM_E, explo
     # per response is monitored instead (comt/frac_resp_with_object, comt/spans_sam_per_resp).
     C, _expect = local_coverage(feats, empty_ok_targets, count_n)
     info["g_cov"] = C
-    # (1) global gdino block: the thesis anchor, paid whatever the answer (emission floor; quality top-up in the trainer)
+    # (1) global gdino block: paid whatever the answer (emission floor; quality top-up in the trainer)
     # gdino_per_image pays the floor once per bound image (2 images, 2 blocks -> 2x) instead of the
     # per-image average, so a per-image scene read on a multi-image prompt is worth its extra length; single image unchanged
     r_gdino = lam_g * rho_min * (float(min(n_bound_gdino, n_img)) if gdino_per_image else g_gdino)

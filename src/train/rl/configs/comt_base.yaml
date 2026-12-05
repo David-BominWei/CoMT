@@ -33,17 +33,17 @@ actor_rollout_ref:
     gpu_memory_utilization: 0.5
     engine_kwargs:
       vllm:
-        logits_processors: ["comt_rl.guard_v94:CoMTSpanGuardV94"]   # span guard (forces span interiors)
+        logits_processors: ["comt_rl.span_guard:CoMTSpanGuard"]   # span guard (forces span interiors)
 
 reward_model:
   reward_kwargs:
-    comt_grounding:             # R_answer + R_visual (comt_rl.grounding_v2 via the grounding service)
+    comt_grounding:             # R_answer + R_visual (comt_rl.grounding_quality via the grounding service)
       enable: true
       url: "http://127.0.0.1:${oc.env:COMT_GROUND_PORT,52099}/analyze"
       image_root: "${oc.env:IMAGE_ROOT}"
       targets: true             # the service also returns per-span teacher targets for the head losses
       version: 2
-      v24: true
+      count_aware: true
       lam_d: 0.10
       lam_g: 0.10
       rho_min: 0.8

@@ -1,4 +1,4 @@
-"""CoMT grounding-head losses inside the verl actor update (run B), reproducing the SFT objectives.
+"""CoMT grounding-head losses inside the verl actor update, reproducing the SFT objectives.
 CoMT token set: 16 distinct <|gdino_pad_k|>, no per-object <dino> span, <|sam_empty|> may close a SAM span.
 
 Losses on the final post-norm hidden states of the pads of every well-formed span in a sampled response:
@@ -157,11 +157,11 @@ def _tid(tok, t):
 
 
 def channel_ids(tok):
-    """channel -> {start, end, seq (interior ids in order), empty (alternative closing id or None)}; same table as guard_v94."""
+    """channel -> {start, end, seq (interior ids in order), empty (alternative closing id or None)}; same table as span_guard."""
     ch = {"sam": {"start": _tid(tok, "<|sam_start|>"), "end": _tid(tok, "<|sam_end|>"), "seq": [_tid(tok, "<|sam_pad|>")] * N_PAD, "empty": _tid(tok, "<|sam_empty|>")},
           "gdepth": {"start": _tid(tok, "<|gdepth_start|>"), "end": _tid(tok, "<|gdepth_end|>"), "seq": [_tid(tok, "<|gdepth_pad|>")] * N_PAD, "empty": None}}
     pads = [_tid(tok, f"<|gdino_pad_{k}|>") for k in range(1, N_GDINO + 1)]
-    if any(q is None for q in pads):                                    # legacy single-pad layout (v92 and older)
+    if any(q is None for q in pads):                                    # single-pad layout of earlier checkpoints
         pads = [_tid(tok, "<|gdino_pad|>")] * N_PAD
     ch["gdino"] = {"start": _tid(tok, "<|gdino_start|>"), "end": _tid(tok, "<|gdino_end|>"), "seq": pads, "empty": None}
     for c, d in ch.items():
@@ -574,7 +574,7 @@ class CoMTAux(nn.Module):
           mask_iou, dino_obj, empty   the raw means behind kappa_loc (logging)
         target files are per image ('|'-joined), block j of a global channel is verified against image j.
         tok_q=True additionally returns tok_packed / tok_type_packed (per-token span quality, see below)."""
-        from .grounding_v2 import Q_D, Q_DOBJ, Q_EMPTY, Q_G, Q_MASK
+        from .grounding_quality import Q_D, Q_DOBJ, Q_EMPTY, Q_G, Q_MASK
         h = self.heads
         B = len(cu_seqlens) - 1
         out = {k: torch.full((B,), float("nan")) for k in ("gdino", "gdepth", "local", "mask_iou", "dino_obj", "empty")}
@@ -584,7 +584,7 @@ class CoMTAux(nn.Module):
         #   type 1 SAM span: grounded & not duplicate -> 0.5 + 0.5*kappa_mask (0.5 if the mask IoU is not computable),
         #                    ungrounded or duplicate -> -1 (junk); <|sam_empty|> spans are left NaN
         #   type 2 gdino block j: kappa_g of block j   type 3 gdepth block j: kappa_d of block j
-        # Consumed by ray_trainer._comt_token_advantage (zero-mean within the prompt group); ignored unless COMT_TOK_ADV=1.
+        # Consumed by CoMTTrainerMixin._comt_token_advantage (zero-mean within the prompt group); ignored unless COMT_TOK_ADV=1.
         n_tok = int(ids.shape[0])
         want_tok = bool(tok_q)
         tok_q, tok_t = torch.full((n_tok,), float("nan")), torch.zeros((n_tok,), dtype=torch.int8)

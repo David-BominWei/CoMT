@@ -17,10 +17,10 @@ from torch import nn
 
 
 class PointerHead(nn.Module):
-    """v49 pointer-reference resolution (pointer-network style): scaled dot-product between the
+    """pointer-reference resolution (pointer-network style): scaled dot-product between the
     hidden state at a <point> token (query) and each prior SAM anchor span's mean pad hidden
     (keys). Trained with CE over prior anchors against `v49_pointer_tag_idx` targets; at
-    inference the argmax key is the resolved referent (used by the future injection rung)."""
+    inference the argmax key is the resolved referent."""
 
     def __init__(self, hidden_size: int, head_dim: int = 256) -> None:
         super().__init__()
@@ -39,7 +39,7 @@ class PointerHead(nn.Module):
 
 
 class PointerProjector(nn.Module):
-    """v70_fixed: teacher-forced <point> pointer via FEATURE-REGRESSION (replaces PointerHead
+    """teacher-forced <point> pointer via FEATURE-REGRESSION (replaces PointerHead
     classification). Projects a <point> token's hidden through an MLP and cosine-aligns it to its
     target SAM span's MEAN pad hidden (detached teacher). I.e. the <point> token learns to predict
     its referenced object's glimpse feature — no <point_pad> carriers, no re-injection."""
@@ -128,7 +128,7 @@ class AnchorSupervisor(nn.Module):
         pointer_targets,
         pointer_token_id: int,
     ):
-        """v49 pointer-reference CE, computed INSIDE the (DDP-wrapped) supervisor forward.
+        """pointer-reference CE, computed INSIDE the (DDP-wrapped) supervisor forward.
         One batched pointer-head call per step. Returns (loss|None, n, n_correct)."""
         sam = self.sam_branch
         start_id = getattr(sam, "sam_start_token_id", None)
@@ -188,7 +188,7 @@ class AnchorSupervisor(nn.Module):
     def _pointer_projection_loss(
         self, input_ids, hidden_states, labels, pointer_targets, pointer_token_id
     ):
-        """v70_fixed: project each <point> hidden through pointer_projector and cosine-align it with
+        """project each <point> hidden through pointer_projector and cosine-align it with
         its TARGET SAM span's MEAN pad hidden (detached teacher). One batched projector call per step.
         Same (point -> target-span) mapping as the classification path. Returns (loss|None, n, 0)."""
         sam = self.sam_branch
@@ -241,7 +241,7 @@ class AnchorSupervisor(nn.Module):
         output = self._zero_output(hidden_states)
 
         if self.pointer_projector is not None and pointer_targets is not None and pointer_token_id is not None:
-            # v70_fixed: feature-regression pointer (projector -> cosine to target SAM-mean). Reuses the
+            # feature-regression pointer (projector -> cosine to target SAM-mean). Reuses the
             # pointer_ref_loss output key so the trainer's pointer_loss_weight wiring is unchanged.
             ptr_loss, ptr_n, ptr_correct = self._pointer_projection_loss(
                 input_ids, hidden_states, labels, pointer_targets, int(pointer_token_id)
@@ -272,7 +272,7 @@ class AnchorSupervisor(nn.Module):
             output["sam_dice_loss"] = sam_output["sam_dice_loss"]
             output["sam_alignment_loss"] = sam_output["sam_alignment_loss"]
             output["sam_active"] = sam_output["sam_active"]
-            # v86 <|sam_empty|>. This dict is forwarded key by key, so a branch loss that is not
+            # <|sam_empty|>. This dict is forwarded key by key, so a branch loss that is not
             # named here is silently dropped -- the branch computes it and nothing ever sees it.
             output["sam_empty_loss"] = sam_output.get("sam_empty_loss", output["sam_empty_loss"])
             output["sam_empty_active"] = sam_output.get("sam_empty_active", output["sam_empty_active"])

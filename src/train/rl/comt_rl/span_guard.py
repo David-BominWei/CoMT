@@ -1,6 +1,6 @@
-"""CoMT span guard for the v94 token set (27 added tokens), as a vLLM V1 logits processor.
+"""CoMT span guard for the 27 added tokens, as a vLLM V1 logits processor.
 
-Channels and their forced interiors (the g16m SFT targets, comt_v86_g16m.json):
+Channels and their forced interiors (as in the SFT targets):
   sam     <|sam_start|>    -> 4 x <|sam_pad|>  -> <|sam_end|>        (an object was segmented)
                                                or <|sam_empty|>      (nothing matched: the empty token REPLACES the end token)
   gdino   <|gdino_start|>  -> <|gdino_pad_1|> ... <|gdino_pad_16|> in order -> <|gdino_end|>
@@ -8,20 +8,16 @@ Channels and their forced interiors (the g16m SFT targets, comt_v86_g16m.json):
 The end-or-empty decision of a SAM span is the policy's (both sides are CE-trained in the SFT: <|sam_end|> on object
 spans, <|sam_empty|> on the 2,953 empty spans); COMT_SAM_EMPTY_MODE selects how the guard treats it:
   choice       both tokens keep their logits, everything else is banned (default; RL rollouts)
-  never        <|sam_end|> forced (the setting for lite-eval comparisons)
+  never        <|sam_end|> forced
   threshold:P  <|sam_empty|> iff its probability renormalised over {end, empty} exceeds P
-(The first version of this guard asked pad-vs-empty right after <|sam_start|>, a position the SFT never trains, which is
-why checkpoint-600 "chose" empty 97% of the time there.)
 Outside a span every pad / end / <|sam_empty|> / <point_end> is banned; <point> is always followed by a forced <point_end>;
-span cap COMT_MAX_SPANS (32, was 20); <point> budget 24; EOS banned right after a span closes; gated no-repeat n-gram and
+span cap COMT_MAX_SPANS (default 32); <point> budget 24; EOS banned right after a span closes; gated no-repeat n-gram and
 repetition-loop stop. COMT_GUARD_RL=1 = rollout mode (no soft bans, no repetition blocker, loop stop on).
 Pads, <|gdino_end|>, <|gdepth_end|> and <point_end> are forced, so the RL actor must exclude them from the policy-gradient
-loss (ray_trainer._comt_forced_ids); every <|X_start|> and, in choice mode, <|sam_end|> / <|sam_empty|> stay in the loss.
-Usage: logits_processors=["comt_rl.guard_v94:CoMTSpanGuardV94"] (comt_rl installed with src/train/rl).
-the per-request step used ~30 scalar GPU writes (one CUDA launch each) plus a set union per
-token, which made 12k-token rollouts CPU-bound (GPU idle, NCCL watchdog abort of the other ranks). The bans are now
-one indexed write from a per-device cached index tensor, `only()` is a fill_ plus one write, and the end-vs-empty
-choice keeps both logits without a host sync. Same logits as before (checked against the scalar version).
+loss (CoMTTrainerMixin._comt_forced_ids); every <|X_start|> and, in choice mode, <|sam_end|> / <|sam_empty|> stay in the loss.
+Usage: logits_processors=["comt_rl.span_guard:CoMTSpanGuard"] (comt_rl installed with src/train/rl).
+The per-request step stays on the GPU: the bans are one indexed write from a per-device cached index tensor, `only()`
+is a fill_ plus one write, and the end-vs-empty choice keeps both logits without a host sync.
 """
 import os
 import random
@@ -42,7 +38,7 @@ MI_ORD = {"second": 2, "third": 3, "fourth": 4, "right": 2}
 SAM_EMPTY_MODE = os.environ.get("COMT_SAM_EMPTY_MODE", "choice")
 
 
-class CoMTSpanGuardV94(AdapterLogitsProcessor):
+class CoMTSpanGuard(AdapterLogitsProcessor):
     def __init__(self, vllm_config, device, is_pin_memory):
         super().__init__(vllm_config, device, is_pin_memory)
         from transformers import AutoTokenizer
@@ -55,7 +51,7 @@ class CoMTSpanGuardV94(AdapterLogitsProcessor):
                                                                 "<|dino_start|>", "<|dino_pad|>", "<|dino_end|>")) if i is not None]
         self.eos = [i for i in (_tid(tok, "<|im_end|>"), _tid(tok, "<|endoftext|>")) if i is not None]
         self.stop_id = _tid(tok, "<|endoftext|>")
-        self.max_spans = int(os.environ.get("COMT_MAX_SPANS", "32"))   # 20 -> 32 
+        self.max_spans = int(os.environ.get("COMT_MAX_SPANS", "32"))
         self.point_budget = int(os.environ.get("COMT_POINT_BUDGET", "24"))
         self.norepeat_n = int(os.environ.get("COMT_NOREPEAT_NGRAM", "4"))
         self.rl_mode = os.environ.get("COMT_GUARD_RL", "0") == "1"

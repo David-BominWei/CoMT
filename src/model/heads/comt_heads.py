@@ -17,7 +17,7 @@ Head inventory (hidden = 2560 for Qwen3-VL-4B):
   gdepth_level_head     token j -> Depth Anything level j -> 32x32 depth map (L1 + grad + rank)
   object_depth_head     2560 -> 1             scalar object depth (margin ranking)
   pointer_projector     2560 -> 2560 -> 2560  <point> hidden -> mean pad hidden of the target SAM span (cosine)
-  sam_empty_null        [2560]                learned null latent for <|sam_empty|> spans (present in v92+ heads)
+  sam_empty_null        [2560]                learned null latent for <|sam_empty|> spans (loaded when the checkpoint has it)
 
 """
 import json
@@ -27,7 +27,7 @@ import torch
 import torch.nn as nn
 
 from .pointer import PointerProjector
-from .v80_heads import FieldReconHead, GdepthLevelRecon
+from .recon_heads import FieldReconHead, GdepthLevelRecon
 
 
 class SamBranchHeads(nn.Module):

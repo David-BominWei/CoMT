@@ -4,7 +4,7 @@
 src/train/sft/
 ├── llamafactory/   LLaMA-Factory 0.9.4.dev0 (hiyouga/LLaMA-Factory 6a2eafba), with the changes listed below
 ├── comt_sft/       our CoMT stage (`stage: comt`): workflow, CoMTTrainer, grounding-head branches, dataset, arguments
-├── configs/        comt_v96.yaml (the v96 SFT run), ds_z2.json (DeepSpeed ZeRO-2)
+├── configs/        comt_sft.yaml (the SFT run of the paper), ds_z2.json (DeepSpeed ZeRO-2)
 └── pyproject.toml  installs both packages and the llamafactory-cli entry point
 ```
 
@@ -16,7 +16,7 @@ transformers 5.20.1 / deepspeed 0.19.7 (the single environment of `scripts/setup
 
 - https://github.com/hiyouga/LLaMA-Factory, commit `6a2eafbae35ef926ca6ec7b6eebb9c0dc1bf3b1a` (2025-12-24, version 0.9.4.dev0).
   License: Apache-2.0 (`LICENSE`).
-- This copy is upstream plus the CoMT changes below: the code that trained the v96 SFT checkpoints.
+- This copy is upstream plus the CoMT changes below: the code that trained the paper's SFT checkpoints.
 
 ## What differs from upstream
 
@@ -31,7 +31,7 @@ Moved out of llamafactory into `comt_sft`:
 | `data/comt_dataset.py` | `comt_sft/comt_dataset.py` |
 | `hparams/finetuning_args.py`: `CoMTArguments` (the CoMT hyperparameters) | `comt_sft/args.py`; `FinetuningArguments` still inherits it |
 | the CoMT checks at the end of `FinetuningArguments.__post_init__` | `CoMTArguments._comt_post_init`, called at the same point |
-| `train/comt/v80_heads.py`, `field_decoder.py` | `comt_model.heads` (identical files, shared with RL) |
+| `train/comt/v80_heads.py`, `field_decoder.py` | `comt_model/heads/recon_heads.py`, `field_decoder.py` (shared with RL) |
 | `train/comt/anchors/DepthAnything` | `depth_anything_v2` (`src/experts`, identical code) |
 
 Dropped from `train/comt`: `anchor_models.py` (not imported anywhere) and a design note.
@@ -44,13 +44,26 @@ Removed from `comt_sft` after the move (code of earlier variants that neither re
 - the per-object depth anchor branch (`depth_branch.py`; `anchor_model_id` is `sam3`), the visual token bridge
   (`visual_token_bridge.py`), code-token prediction (`codebook.py`) and the latent quantizers (`quantizer.py`; the mode
   was `none`, an identity)
-- 113 options of `CoMTArguments` and their checks, and the 31 keys of `configs/comt_v96.yaml` that set them
+- 113 options of `CoMTArguments` and their checks, and the 31 keys of `configs/comt_sft.yaml` that set them
 - debug dumps and probes read from the environment (`COMT_V80_DEBUG`, `COMT_V80_DUMP`, `COMT_V80_MEMDUMP`,
   `COMT_V80_POSPROBE`, `COMT_V80_SLOTABLATE`, `COMT_V80_LOG_SHUFFLE`, `COMT_DUMP_*`, `COMT_CE_PROBE`), the overrides
   `COMT_V80_LOSSMODE`, `COMT_V80_TARGET`, `COMT_V80_SPATIAL_RESIDUAL`, `COMT_EMA_TEACHER`, `COMT_V70_NO_REINJECT`, and the
   run-name check (`COMT_SKIP_NAME_CHECK`)
 - in llamafactory: the new-token gradient mask of `train/sft/trainer.py` (option `apply_embed_lr`, off in both released
   configurations) and the option `sam_prompt_distill_log_scale` of `hparams/finetuning_args.py` (read only by removed code)
+
+Renamed after the move (names only; the fork's names carried internal version labels):
+
+- `configs/comt_v96.yaml` -> `configs/comt_sft.yaml`; `train/comt/v80_heads.py` -> `comt_model/heads/recon_heads.py`
+- options `v80_field_recon` -> `field_recon`, `v80_dino_field_recon` -> `dino_field_recon`, `v80_loss_mode` ->
+  `field_loss_mode`, `v80_decoder_d_model` / `v80_decoder_layers` -> `field_decoder_d_model` / `field_decoder_layers`
+- in `sam_branch.py`: the constructor argument `v80_field_grid` -> `field_grid`, the methods `_apply_v80_field_losses`,
+  `_v80_field_losses`, `_v80_masked_field_recon` (the `v80_` dropped), and the loss-dict keys `v80_gdino_field_loss` /
+  `v80_dino_field_loss` -> `gdino_field_loss` / `dino_field_loss`
+- `gdepth_head_mode` values `v80_level_recon` -> `level_recon`, `v83_dpt_recon` -> `dpt_recon`
+- environment variable `COMT_V80_DISTINCT_PADS` -> `COMT_GDINO_DISTINCT_PADS`
+- default run names: `comt_v96full_tokinit_seed7` -> `comt_warmup`, `comt_v96full_notok_seed7` -> `pure_warmup`
+- unchanged: the keys of `heads_config.json`, the state-dict names of the heads, and the data file and directory names
 
 What stays in llamafactory, by file (lines added / removed against upstream):
 
@@ -66,13 +79,13 @@ What stays in llamafactory, by file (lines added / removed against upstream):
 | `model/adapter.py` | +5 | re-tie `lm_head` to the embeddings after a LoRA merge |
 | `train/tuner.py` | +5 / -33 | `stage: comt` -> `comt_sft.run_comt`; the removed trainers dropped |
 | `train/sft/trainer.py`, `train/sft/workflow.py`, `train/trainer_utils.py` | +149 / -3 | think-span weighted CE, EMA callbacks, weight tying before training |
-| `train/lora_ema.py`, `train/full_ema.py` | new | LoRA-only and full-parameter EMA callbacks (off in v96) |
+| `train/lora_ema.py`, `train/full_ema.py` | new | LoRA-only and full-parameter EMA callbacks (off in the paper run) |
 | `launcher.py`, `train/callbacks.py`, `extras/misc.py` | +10 / -3 | refuse more ranks than GPUs; default wandb project; trl version pin |
 
-## Equivalence with the fork that trained v96
+## Equivalence with the fork that trained the paper model
 
 - `comt_sft` is the fork's CoMT stage without the code listed under "Removed from `comt_sft`" above. What was removed
-  is unreachable under `configs/comt_v96.yaml` with the overrides of `scripts/train_comt_stage1_warmup.sh` and of
+  is unreachable under `configs/comt_sft.yaml` with the overrides of `scripts/train_comt_stage1_warmup.sh` and of
   `scripts/train_pure_stage1_warmup.sh`.
 - Checked by running the code before and after the removal on the same inputs: 8 optimizer steps on CPU in fp32, on
   8 rows that cover every row type, once per released configuration. The loss of every step, the gradient norms and
@@ -81,16 +94,16 @@ What stays in llamafactory, by file (lines added / removed against upstream):
   metadata no longer names the removed, parameter-free quantizer module. Its 87 tensors are the same, and a file
   written by either version loads in the other.
 - Two statements differ from the fork in the code that is kept: the Depth Anything checkpoint path comes from
-  `COMT_TEACHERS_DIR` (only used by the DPT gdepth head, off in v96), and `sam_branch.py` warns when a DINO or depth
+  `COMT_TEACHERS_DIR` (only used by the DPT gdepth head, off in the paper run), and `sam_branch.py` warns when a DINO or depth
   field file is missing or unreadable (that image's field loss is 0, as before) and when a field directory does not exist.
 - Three `CoMTArguments` defaults that were host paths are now empty strings (the config sets all three).
 - The other llamafactory files are unchanged, except for the two removals listed above and for `train/tuner.py` and
   `data/loader.py`, whose imports now name `comt_sft`.
-- `configs/comt_v96.yaml` has the keys of the paper run's SFT config that are still options, in the same order with the
+- `configs/comt_sft.yaml` has the keys of the paper run's SFT config that are still options, in the same order with the
   same values; the 7 host paths are empty and set by the launcher, and `deepspeed` points to `configs/ds_z2.json`
   (the same ZeRO-2 file).
 
-## transformers 5 compatibility (2026-12-04)
+## transformers 5 compatibility
 
 Changes that let the same code run on transformers 5.20 (all guarded, so 4.57 behaves as before):
 

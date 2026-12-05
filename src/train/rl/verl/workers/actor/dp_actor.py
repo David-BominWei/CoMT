@@ -235,7 +235,7 @@ class DataParallelPPOActor(CoMTActorMixin, BasePPOActor):
                 if capture_hidden:
                     def _grab(_m, _i, out):
                         self._comt_hidden = out[0] if out.dim() == 3 else out      # [nnz, H]
-                        self._comt_hidden_full = out   # [v2.20 probe] the tensor on the loss path (the [0] view above is its child, not its ancestor)
+                        self._comt_hidden_full = out   # the tensor on the loss path (the [0] view above is its child, not its ancestor)
                     hook = self._comt_norm_module().register_forward_hook(_grab)
                     self._comt_ids, self._comt_cu = input_ids_rmpad.squeeze(0), cu_seqlens
                 try:
@@ -375,7 +375,7 @@ class DataParallelPPOActor(CoMTActorMixin, BasePPOActor):
         if isinstance(grad_norm, DTensor):
             grad_norm = grad_norm.full_tensor()
 
-        # v2.3 diagnostics (2026-10-27): count non-finite gradient steps (fp16: the scaler skips them silently; bf16: the
+        # diagnostics: count non-finite gradient steps (fp16: the scaler skips them silently; bf16: the
         # guarded branch below skips them) and expose the loss scale so a scaler collapse is visible. Logging only.
         self._nonfinite_steps = getattr(self, "_nonfinite_steps", 0) + int(not torch.isfinite(grad_norm))
         self._last_grad_scale = float(self.scaler.get_scale()) if self.scaler is not None else 1.0
@@ -444,7 +444,7 @@ class DataParallelPPOActor(CoMTActorMixin, BasePPOActor):
             pass
             # print("[error in compute_log_prob] mm_token_type_ids not found")
         non_tensor_select_keys = ["multi_modal_inputs"] if has_multi_modal_inputs else []
-        # [CoMT] decode-and-verify quality of the global blocks (reward v2.5 top-up): only when the worker asks for it
+        # [CoMT] decode-and-verify quality of the global blocks (reward top-up): only when the worker asks for it
         # (actor pass, never the reference pass) and the grounding service supplied per-sample teacher targets
         comt_aux = None
         self._comt_quality = None
@@ -477,8 +477,8 @@ class DataParallelPPOActor(CoMTActorMixin, BasePPOActor):
                     want_tok = os.environ.get("COMT_TOK_ADV", "0") == "1"
                     q = comt_aux.quality(self._comt_hidden, self._comt_ids, self._comt_cu, list(model_inputs["comt_target_path"]),
                                          list(model_inputs.get("comt_mask_path", [])), list(model_inputs.get("comt_image", [])), tok_q=want_tok)
-                    # [tok-adv, 2026-10-24] per-token span quality is packed like the forward; ship it as [B, resp_len]
-                    # only when COMT_TOK_ADV=1 (ray_trainer._comt_token_advantage consumes it), otherwise drop it so the
+                    # [tok-adv] per-token span quality is packed like the forward; ship it as [B, resp_len]
+                    # only when COMT_TOK_ADV=1 (CoMTTrainerMixin._comt_token_advantage consumes it), otherwise drop it so the
                     # shipped tensors are exactly the pre-existing per-sample ones
                     tp, tt = q.pop("tok_packed", None), q.pop("tok_type_packed", None)
                     if tp is not None and want_tok:
@@ -544,7 +544,7 @@ class DataParallelPPOActor(CoMTActorMixin, BasePPOActor):
 
         if self.config.use_kl_loss:
             select_keys.append("ref_log_prob")
-            if "opd_mask" in data.batch.keys():          # [OPD, 2026-10-24] per-token mask for the KL-to-reference term
+            if "opd_mask" in data.batch.keys():          # [OPD] per-token mask for the KL-to-reference term
                 select_keys.append("opd_mask")
         if self.config.tis_imp_ratio_cap > 0:
             assert "rollout_log_probs" in data.batch.keys(), (
@@ -649,7 +649,7 @@ class DataParallelPPOActor(CoMTActorMixin, BasePPOActor):
                             logprob=log_prob, ref_logprob=ref_log_prob, kl_penalty=self.config.kl_loss_type
                         )
                         if "opd_mask" in model_inputs:
-                            # [OPD, 2026-10-24] on-policy distillation: the reference is a teacher and the term is restricted to
+                            # [OPD] on-policy distillation: the reference is a teacher and the term is restricted to
                             # the tokens the trainer marked (reasoning-domain prompts, no visual/forced tokens). Token-mean over
                             # the marked tokens of the micro-batch; micro-batches without any marked token contribute 0.
                             om = model_inputs["opd_mask"].to(kld.dtype)
@@ -659,7 +659,7 @@ class DataParallelPPOActor(CoMTActorMixin, BasePPOActor):
                             kl_loss = agg_loss(loss_mat=kld, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
 
                         kl_coef = self.config.kl_loss_coef
-                        if "opd_mask" in model_inputs:   # [OPD schedule, 2026-10-24] the trainer's coefficient for this step, if scheduled
+                        if "opd_mask" in model_inputs:   # [OPD schedule] the trainer's coefficient for this step, if scheduled
                             kl_coef = float(data.meta_info.get("opd_kl_coef", kl_coef))
                         policy_loss = policy_loss + kl_loss * kl_coef
                         micro_batch_metrics["actor/kl_loss"] = kl_loss.detach().item() * loss_scale_factor
@@ -671,7 +671,7 @@ class DataParallelPPOActor(CoMTActorMixin, BasePPOActor):
                     else:
                         loss = policy_loss * loss_scale_factor
                     if comt_aux is not None:
-                        if os.environ.get("COMT_MASK_BACKBONE", "0") == "1":   # [v2.20] gradient-scale probe: |d loss/d hidden| of the policy loss, to set COMT_MASK_COEF against comt/hgrad_mask_norm
+                        if os.environ.get("COMT_MASK_BACKBONE", "0") == "1":   # gradient-scale probe: |d loss/d hidden| of the policy loss, to set COMT_MASK_COEF against comt/hgrad_mask_norm
                             try:
                                 gp, = torch.autograd.grad(loss, getattr(self, "_comt_hidden_full", self._comt_hidden), retain_graph=True)
                                 micro_batch_metrics["comt/hgrad_policy_norm"] = float(gp.norm())
@@ -683,7 +683,7 @@ class DataParallelPPOActor(CoMTActorMixin, BasePPOActor):
                             list(model_inputs["comt_image"]), scale=loss_scale_factor,
                         )
                         loss = loss + aux   # surrogate: carries the (already scaled) head-loss gradient into the LLM
-                        # [v2.20] connectivity evidence for the backbone-coupled terms: the surrogate requires grad only if the hooked hidden
+                        # connectivity evidence for the backbone-coupled terms: the surrogate requires grad only if the hooked hidden
                         # states are in the autograd graph of this forward (then its backward reaches the backbone parameters)
                         aux_metrics["comt/aux_connected"] = float(bool(aux.requires_grad)); aux_metrics["comt/aux_abs"] = float(aux.detach().abs())
                         micro_batch_metrics.update(aux_metrics)

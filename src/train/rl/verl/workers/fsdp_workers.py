@@ -846,7 +846,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             if self.rank == 0:
                 print("reference model:", ref_model_path)
             local_path = copy_to_local(ref_model_path, use_shm=use_shm)
-            # [OPD, 2026-10-24] _build_model_optimizer also (re)sets self.tokenizer / self.processor from the model path; when
+            # [OPD] _build_model_optimizer also (re)sets self.tokenizer / self.processor from the model path; when
             # the reference is a different checkpoint (a teacher) the actor's own tokenizer/processor must survive, since they
             # are saved with every checkpoint and define the generation ids. No-op when the reference is the actor's path.
             _actor_tok, _actor_proc = getattr(self, "tokenizer", None), getattr(self, "processor", None)
@@ -1006,7 +1006,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         data.meta_info["max_token_len"] = self.config.rollout.log_prob_max_token_len_per_gpu
         data.meta_info["use_dynamic_bsz"] = self.config.rollout.log_prob_use_dynamic_bsz
         data.meta_info["temperature"] = self.config.rollout.temperature
-        # [CoMT] actor pass only: ask for the decode-and-verify quality of the global blocks (reward v2.5 top-up)
+        # [CoMT] actor pass only: ask for the decode-and-verify quality of the global blocks (reward top-up)
         if not is_lora and os.environ.get("COMT_AUX", "0") == "1" and "comt_target_path" in data.non_tensor_batch:
             data.meta_info["comt_quality"] = True
         # perform recompute log_prob

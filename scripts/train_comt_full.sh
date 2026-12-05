@@ -11,9 +11,9 @@
 #     bash scripts/train_comt_full.sh
 #
 # With the paper's separate environments instead: SFT_ENV=<setup_env.sh sft venv> RL_ENV=<setup_env.sh rl venv>.
-# Outputs under COMT_OUTPUT_DIR: sft/checkpoints/<RUN_NAME>/checkpoint-400, teacher/checkpoints/VERO_I_gspoDS_kl_600/global_step_250,
-# rl1_in/{policy,heads}, rl/checkpoints/COMTV96_opd_tokadv_from_ck400/global_step_100, rl2_in/{policy,heads},
-# rl/checkpoints/COMTV96_opd_decay_from_s100/global_step_50 (= the best checkpoint, cumulative step 150), final/{policy,heads}.
+# Outputs under COMT_OUTPUT_DIR: sft/checkpoints/<RUN_NAME>/checkpoint-400, teacher/checkpoints/vero_teacher/global_step_250,
+# rl1_in/{policy,heads}, rl/checkpoints/comt_rl1/global_step_100, rl2_in/{policy,heads},
+# rl/checkpoints/comt_rl2/global_step_50 (= the best checkpoint, cumulative step 150), final/{policy,heads}.
 # DRY_RUN=1 prints the stage commands without running them. Wall clock on 4 x RTX A6000: SFT ~4 h, teacher ~3 days
 # (250 steps), RL-1 ~1 day, RL-2 ~12 h.
 set -euo pipefail
@@ -24,12 +24,12 @@ SFT_ENV=${SFT_ENV:-${COMT_ENV:-}}; RL_ENV=${RL_ENV:-${COMT_ENV:-}}
 : "${GPUS:?}" "${MODEL_PATH:?}" "${COMT_TEACHERS_DIR:?}" "${COMT_SFT_DATA:?}" "${COMT_DATA_DIR:?}" "${COMT_OUTPUT_DIR:?}"
 [ -n "${COMT_ENV_FILE:-}" ] || [ -n "${OPENAI_API_KEY:-}" ] || { echo "set COMT_ENV_FILE or OPENAI_API_KEY (grounding service)" >&2; exit 1; }
 export GPUS COMT_TEACHERS_DIR COMT_DATA_DIR
-RUN_NAME=${RUN_NAME:-comt_v96full_tokinit_seed7}
+RUN_NAME=${RUN_NAME:-comt_warmup}
 O=$COMT_OUTPUT_DIR
 SFT_CKPT=$O/sft/checkpoints/$RUN_NAME/checkpoint-400
-TEACHER_STEP=$O/teacher/checkpoints/VERO_I_gspoDS_kl_600/global_step_250
-RL1_STEP=$O/rl/checkpoints/COMTV96_opd_tokadv_from_ck400/global_step_100
-RL2_STEP=$O/rl/checkpoints/COMTV96_opd_decay_from_s100/global_step_50
+TEACHER_STEP=$O/teacher/checkpoints/vero_teacher/global_step_250
+RL1_STEP=$O/rl/checkpoints/comt_rl1/global_step_100
+RL2_STEP=$O/rl/checkpoints/comt_rl2/global_step_50
 
 MARK=.comt_stage_done
 stage() {  # stage <output dir> <env dir> <description> <command...>: skip if done, else run, check the output, mark it

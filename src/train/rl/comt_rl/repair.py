@@ -1,8 +1,8 @@
 """Format repair for CoMT rollouts -> Vero format, keeping the model's reasoning and grounding spans untouched.
 
-CoMT-v80 under the Vero prompt usually reasons correctly but ends in its own answer shell ("Final answer: 2",
-\\boxed{} after </answer>, "boxed{87}" without a backslash, no <answer> block). The warm-up teaches the Vero shell by
-rewriting only the final answer section:
+A checkpoint that has not learned the Vero answer format can reason correctly but end in its own answer shell
+("Final answer: 2", \\boxed{} after </answer>, "boxed{87}" without a backslash, no <answer> block). `repair` rewrites
+only the final answer section:
 
     <think> ...model reasoning with spans, unchanged... </think>
     <answer>

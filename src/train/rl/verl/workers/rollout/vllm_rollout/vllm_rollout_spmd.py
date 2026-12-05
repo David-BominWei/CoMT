@@ -220,7 +220,7 @@ class vLLMRollout(BaseRollout):
         if not config.enforce_eager and cudagraph_capture_sizes:
             if isinstance(cudagraph_capture_sizes, (list, tuple, ListConfig)):  # CoMT: oc.decode'd env lists are plain lists
                 compilation_args = {"cudagraph_capture_sizes": cudagraph_capture_sizes}
-                # CoMT 2026-11-07: optional cudagraph_mode (e.g. PIECEWISE / FULL_AND_PIECEWISE); vLLM default otherwise
+                # CoMT: optional cudagraph_mode (e.g. PIECEWISE / FULL_AND_PIECEWISE); vLLM default otherwise
                 if config.get("cudagraph_mode"):
                     compilation_args["cudagraph_mode"] = config.get("cudagraph_mode")
                 if _use_compilation_mode:
@@ -390,7 +390,7 @@ class vLLMRollout(BaseRollout):
                 ] * batch_size
 
         # users can customize different sampling_params at different run
-        # 2026-10-23: per-rank rollout timing (wall / cpu / lengths) so a straggler rank is visible in the trainer log
+        # per-rank rollout timing (wall / cpu / lengths) so a straggler rank is visible in the trainer log
         import resource as _res
         import time as _time
         _t0, _c0 = _time.time(), _res.getrusage(_res.RUSAGE_SELF)

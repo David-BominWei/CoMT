@@ -27,7 +27,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import (
 
 try:  # transformers <= 5.x early: model-specific cache class
     from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5DynamicCache
-except ImportError:  # transformers 5.20: Qwen3.5 uses the generic DynamicCache (2026-11-06, CoMT port)
+except ImportError:  # transformers 5.20: Qwen3.5 uses the generic DynamicCache (CoMT port)
     from transformers.cache_utils import DynamicCache as Qwen3_5DynamicCache
 
 from transformers.utils.import_utils import is_causal_conv1d_available, is_flash_linear_attention_available

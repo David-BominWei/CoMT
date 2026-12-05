@@ -1,7 +1,7 @@
-# CoMT stage 1: SFT warm-up (v96: experiment comt_v96full_tokinit_seed7). 1 epoch = 400 steps at effective batch 32.
+# CoMT stage 1: SFT warm-up. 1 epoch = 400 steps at effective batch 32.
 # Run with scripts/train_comt_stage1_warmup.sh: it sets the data and output paths, the gradient accumulation for
 # the GPU count, and the CoMT environment switches (bottleneck schedule, anchor-head lr, added-token re-init).
-# Values are the as-run v96 settings. Keys marked [launcher] are overridden on the command line.
+# Values are the settings of the paper run. Keys marked [launcher] are overridden on the command line.
 
 ### model
 model_name_or_path: Qwen/Qwen3-VL-4B-Instruct   # [launcher] set by the launcher (MODEL_PATH, default Qwen/Qwen3-VL-4B-Instruct)
@@ -52,7 +52,7 @@ enable_gist_head: true
 global_gist_dir: ""   # [launcher] $COMT_SFT_DATA/v95_global_gist
 anchor_gist_dino_weight: 0.3
 anchor_gist_depth_weight: 0.3
-gdepth_head_mode: v80_level_recon
+gdepth_head_mode: level_recon
 gdepth_field_dir: ""   # [launcher] $COMT_SFT_DATA/v95_depth_field
 gdepth_level_loss_weight: 1.0
 gdepth_da_tau: 0.07
@@ -90,7 +90,7 @@ tokenized_path: ""   # [launcher] $COMT_OUTPUT_DIR/tokenized/comt_v95_depthall_i
 
 ### output
 output_dir: ""   # [launcher] $COMT_OUTPUT_DIR/checkpoints/<run_name>
-run_name: comt_v96full_tokinit_seed7
+run_name: comt_warmup
 logging_steps: 1
 save_steps: 50
 save_total_limit: 10
@@ -117,12 +117,12 @@ seed: 7
 data_seed: 7
 
 ### DINO field reconstruction, bottleneck, frozen modules, optimizer
-v80_field_recon: true
+field_recon: true
 dino_field_dir: ""   # [launcher] $COMT_SFT_DATA/v80_dino_field
-v80_loss_mode: gc_rc
-v80_dino_field_recon: true
-v80_decoder_d_model: 256
-v80_decoder_layers: 2
+field_loss_mode: gc_rc
+dino_field_recon: true
+field_decoder_d_model: 256
+field_decoder_layers: 2
 freeze_vision_tower: true
 freeze_multi_modal_projector: false
 freeze_language_model: false

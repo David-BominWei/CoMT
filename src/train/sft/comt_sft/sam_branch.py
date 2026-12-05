@@ -47,7 +47,7 @@ DEFAULT_IGNORE_INDEX = -100
 
 
 def _eq_pad(ids_tensor, pad_id):
-    """ids == pad_id where pad_id is an int or a tuple/list of ints (g16: 16 distinct gdino pad tokens)."""
+    """ids == pad_id where pad_id is an int or a tuple/list of ints (16 distinct gdino pad tokens)."""
     if isinstance(pad_id, (tuple, list)):
         return torch.isin(ids_tensor, torch.as_tensor(list(pad_id), device=ids_tensor.device, dtype=ids_tensor.dtype))
     return ids_tensor == int(pad_id)
@@ -195,7 +195,7 @@ def _normalize_pred_mask_tensor(masks, *, device: torch.device) -> torch.Tensor:
 
 
 class GdepthReconHead(nn.Module):
-    """v63: reconstruct a 32x32 relative-depth map from the 4 global-depth (<gdepth>) hidden states.
+    """reconstruct a 32x32 relative-depth map from the 4 global-depth (<gdepth>) hidden states.
     Each of the 4 hiddens corresponds to a quadrant (row-major: TL, TR, BL, BR -- same order as the
     2x2 adaptive-avg-pool used to build the teacher). A SHARED 2-layer MLP maps each hidden -> a 16x16
     patch; the four patches are assembled by quadrant into a 32x32 map; an OPTIONAL 3x3 conv smooths
@@ -227,8 +227,8 @@ def gdepth_reconstruction_loss(
     huber_delta: float = 0.1, rank_pairs: int = 1024, rank_tau: float = 0.03, rank_margin: float = 0.0,
 ):
     """L_gdepth = rec_w*Huber + grad_w*Grad + rank_w*Rank.  pred,target: [32,32], per-image min-max
-    normalized to [0,1] with LARGER = NEARER (DepthAnything-V2 disparity-like convention, verified in
-    precompute_object_depths.py). Ranking skips pairs with |target_i - target_j| < rank_tau (ambiguous).
+    normalized to [0,1] with LARGER = NEARER (DepthAnything-V2 disparity-like convention).
+    Ranking skips pairs with |target_i - target_j| < rank_tau (ambiguous).
     Returns (total, (l_rec, l_grad, l_rank))."""
     target = target.to(pred.dtype)
     l_rec = F.huber_loss(pred, target, delta=float(huber_delta))
@@ -287,7 +287,7 @@ class SamBranch(nn.Module):
         gdino_token_ids: tuple | None = None,   # (start, pad, end) for <|gdino_*|>
         gdepth_token_ids: tuple | None = None,  # (start, pad, end) for <|gdepth_*|>
         global_gist_dir: str | None = None,
-        gdepth_head_mode: str = "infonce",          # {"infonce" (default), "reconstruct"}
+        gdepth_head_mode: str = "infonce",          # see CoMTArguments.gdepth_head_mode
         gdepth_recon_mlp_hidden: int = 512,
         gdepth_recon_use_conv: bool = True,
         gdepth_rec_weight: float = 1.0,
@@ -300,16 +300,16 @@ class SamBranch(nn.Module):
         gdepth_da_tau: float = 0.07,
         gdepth_da_queue: int = 4096,
         gdepth_da_exclude_same_image: bool = True,
-        # --- v80: full-field DINOv2 reconstruction from the 4-token bottleneck ---
-        v80_field_recon: bool = False,
-        v80_loss_mode: str = "gc_rc",
-        v80_dino_field_recon: bool = False,
+        # --- full-field DINOv2 reconstruction from the 4-token bottleneck ---
+        field_recon: bool = False,
+        field_loss_mode: str = "gc_rc",
+        dino_field_recon: bool = False,
         dino_field_dir: str | None = None,
         gdepth_field_dir: str | None = None,
         gdepth_level_loss_weight: float = 1.0,
-        v80_decoder_d_model: int = 256,
-        v80_decoder_layers: int = 2,
-        v80_field_grid: int = 37,
+        field_decoder_d_model: int = 256,
+        field_decoder_layers: int = 2,
+        field_grid: int = 37,
         dino_field_loss_weight: float = 1.0,
         gdino_field_loss_weight: float = 1.0,
     ) -> None:
@@ -349,7 +349,7 @@ class SamBranch(nn.Module):
             else None
         )
         self._object_dino_cache: OrderedDict[str, object] = OrderedDict()
-        # v50 GLOBAL-GIST heads: project the <|gdino_pad|>/<|gdepth_pad|> hiddens and InfoNCE-align them
+        # GLOBAL-GIST heads: project the <|gdino_pad|>/<|gdepth_pad|> hiddens and InfoNCE-align them
         # to the precomputed [4,D] global teachers (4 pads <-> 4 spatial cells), collapse-guarded like
         # the object DINO head. Keyed by md5(image)[:16] via _load_global_gist.
         self.enable_gist_head = bool(enable_gist_head)
@@ -368,16 +368,12 @@ class SamBranch(nn.Module):
         # optional depth-RECONSTRUCTION head replacing the gdepth InfoNCE alignment (gdepth_head_mode; the
         # default "infonce" keeps the alignment). Both are built; only ONE is used per `gdepth_head_mode`.
         self.gdepth_head_mode = str(gdepth_head_mode).strip().lower()
-        # "dual_da_level" runs BOTH gdepth paths at once. Measured motivation -- grouping every
-        # evaluated model by gdepth mode, CV-Bench-3D Distance is 89.9 (n=3) under da_native and
-        # 88.3 (n=6) under v80_level_recon, while the Depth sub-score moves the other way. The two
-        # objectives appear to protect different halves of the 3D task, so instead of choosing, sum
-        # them. These predicates keep every existing single-mode config behaving exactly as before.
+        # "dual_da_level" runs both gdepth objectives (da_native and level_recon) and sums their losses.
         self._gdepth_use_da = self.gdepth_head_mode in ("da_native", "dual_da_level")
-        self._gdepth_use_level = self.gdepth_head_mode in ("v80_level_recon", "dual_da_level")
+        self._gdepth_use_level = self.gdepth_head_mode in ("level_recon", "dual_da_level")
         # the 4 tokens are expanded into patch fields and decoded by the FROZEN
         # DepthAnything DPT head, so lowering the loss requires the tokens to carry depth.
-        self._gdepth_use_dpt = self.gdepth_head_mode == "v83_dpt_recon"
+        self._gdepth_use_dpt = self.gdepth_head_mode == "dpt_recon"
         self.gdepth_rec_weight = float(gdepth_rec_weight)
         self.gdepth_grad_weight = float(gdepth_grad_weight)
         self.gdepth_rank_weight = float(gdepth_rank_weight)
@@ -390,17 +386,17 @@ class SamBranch(nn.Module):
                             use_conv=bool(gdepth_recon_use_conv))
             if (self.enable_gist_head and self.gdepth_head_mode == "reconstruct") else None
         )
-        # v64 da_native: per-level cross-image InfoNCE to pooled DepthAnything levels (`gdepth_da` target).
+        # da_native: per-level cross-image InfoNCE to pooled DepthAnything levels (`gdepth_da` target).
         # gdepth_head above (Linear H->dino_feature_dim) is reused as the projector. Own level-wise aligner.
         self.gdepth_da_aligner = (
             LevelwiseDAAligner(feature_dim=self.dino_feature_dim, n_levels=4, tau=float(gdepth_da_tau),
                                queue_size=int(gdepth_da_queue), exclude_same_image=bool(gdepth_da_exclude_same_image))
             if (self.enable_gist_head and self._gdepth_use_da) else None
         )
-        # --- v80: full-field DINOv2 reconstruction heads (shared field for dino[masked] + gdino[full]) ---
-        self.v80_field_recon = bool(v80_field_recon)
-        self.v80_loss_mode = str(v80_loss_mode or "gc_rc")
-        self.v80_dino_field_recon = bool(v80_dino_field_recon)
+        # --- full-field DINOv2 reconstruction heads (shared field for dino[masked] + gdino[full]) ---
+        self.field_recon = bool(field_recon)
+        self.field_loss_mode = str(field_loss_mode or "gc_rc")
+        self.dino_field_recon = bool(dino_field_recon)
         self.dino_field_dir = dino_field_dir or None
         self.gdepth_field_dir = gdepth_field_dir or None
         self.gdepth_level_loss_weight = float(gdepth_level_loss_weight)
@@ -411,30 +407,30 @@ class SamBranch(nn.Module):
                                 "will be 0.", _arg, _dir)
         self.dino_field_loss_weight = float(dino_field_loss_weight)
         self.gdino_field_loss_weight = float(gdino_field_loss_weight)
-        self.v80_field_grid = int(v80_field_grid)
+        self.field_grid = int(field_grid)
         self._dino_field_cache: OrderedDict[str, object] = OrderedDict()
-        if self.v80_field_recon:
-            from comt_model.heads.v80_heads import FieldReconHead
-            _g = int(v80_field_grid)
+        if self.field_recon:
+            from comt_model.heads.recon_heads import FieldReconHead
+            _g = int(field_grid)
             self.dino_field_decoder = FieldReconHead(self.hidden_size, self.dino_feature_dim, _g, _g,
-                                                     d_model=int(v80_decoder_d_model), n_layers=int(v80_decoder_layers))
+                                                     d_model=int(field_decoder_d_model), n_layers=int(field_decoder_layers))
             self.gdino_field_decoder = FieldReconHead(self.hidden_size, self.dino_feature_dim, _g, _g,
-                                                      d_model=int(v80_decoder_d_model), n_layers=int(v80_decoder_layers))
+                                                      d_model=int(field_decoder_d_model), n_layers=int(field_decoder_layers))
         else:
             self.dino_field_decoder = None
             self.gdino_field_decoder = None
-        # --- v80 level_recon: 4 gdepth tokens -> per-level dense response -> depth map (no pooling) ---
+        # --- level_recon: 4 gdepth tokens -> per-level dense response -> depth map (no pooling) ---
         if self.enable_gist_head and self._gdepth_use_level:
-            from comt_model.heads.v80_heads import GdepthLevelRecon
+            from comt_model.heads.recon_heads import GdepthLevelRecon
             # DepthAnything vitl intermediate layers are all 1024-wide (the [256,512,1024,1024] in the
-            # v80_heads smoke are DPT out_channels, not the intermediate token dims).
+            # recon_heads smoke are DPT out_channels, not the intermediate token dims).
             self.gdepth_tpl = int(gdepth_tokens_per_level or 1)
             self.gdepth_level_head = GdepthLevelRecon(self.hidden_size, [1024] * 4, out_hw=32,
                                                      tokens_per_level=self.gdepth_tpl)
         else:
             self.gdepth_level_head = None
         if self.enable_gist_head and self._gdepth_use_dpt:
-            from comt_model.heads.v80_heads import GdepthDPTRecon
+            from comt_model.heads.recon_heads import GdepthDPTRecon
             from depth_anything_v2.dpt import DepthAnythingV2
             _da = DepthAnythingV2(encoder="vitl", features=256, out_channels=[256, 512, 1024, 1024])
             _ck = os.path.join(os.environ.get("COMT_TEACHERS_DIR", ""), "Depth-Anything-V2-Large", "depth_anything_v2_vitl.pth")
@@ -922,7 +918,7 @@ class SamBranch(nn.Module):
         return hashlib.md5(p.encode()).hexdigest()[:16]
 
     def _load_global_gist(self, image_path):
-        """v50: load precomputed GLOBAL gist teacher features for an image, keyed by md5(image)[:16].
+        """load precomputed GLOBAL gist teacher features for an image, keyed by md5(image)[:16].
         Returns (gdino[4,D], gdepth[4,D]|None, gdepth_map[32,32]|None, gdepth_da[4,1024]|None), or all None."""
         if not self.global_gist_dir or not image_path:
             return None, None, None, None
@@ -939,7 +935,7 @@ class SamBranch(nn.Module):
                 gp = d["gdepth"].astype("float32") if "gdepth" in d else None
                 # reconstruction target -- per-image min-max [0,1] 32x32 depth map (larger=nearer).
                 gm = d["gdepth_map"].astype("float32") if "gdepth_map" in d else None
-                # v64 da_native: 4 mean-pooled DepthAnything intermediate levels [4,1024], L2-normed.
+                # da_native: 4 mean-pooled DepthAnything intermediate levels [4,1024], L2-normed.
                 gda = d["gdepth_da"].astype("float32") if "gdepth_da" in d else None
                 val = (gd, gp, gm, gda)
             except Exception:
@@ -961,7 +957,7 @@ class SamBranch(nn.Module):
                 arg_name, path, image_path, n, arg_name)
 
     def _load_dino_field(self, image_path):
-        """v80: load the FULL DINOv2 patch field [gh,gw,D] for an image (md5(path-string) key, matches
+        """load the FULL DINOv2 patch field [gh,gw,D] for an image (md5(path-string) key, matches
         _load_global_gist). Returns a float32 CPU tensor or None."""
         if not self.dino_field_dir or not image_path:
             return None
@@ -981,7 +977,7 @@ class SamBranch(nn.Module):
         return fld
 
     def _load_gdepth_field(self, image_path):
-        """v80 level_recon: load the DENSE per-level DepthAnything field [4,gh,gw,D] for an image
+        """level_recon: load the DENSE per-level DepthAnything field [4,gh,gw,D] for an image
         (md5(path-string) key, matches _load_global_gist / _load_dino_field). float32 CPU or None.
         ~11 MB/image fp16 on disk, so the cache is kept smaller than the dino-field one."""
         if not self.gdepth_field_dir or not image_path:
@@ -1001,9 +997,9 @@ class SamBranch(nn.Module):
             self._gdepth_field_cache.popitem(last=False)
         return fld
 
-    def _apply_v80_field_losses(self, losses, input_ids, hidden_states, labels, images, sam3_precomputed_masks_file, zero):
-        """v80: override dino_loss/gist_dino_loss with FULL-FIELD reconstruction over the batch."""
-        if not self.v80_field_recon:
+    def _apply_field_losses(self, losses, input_ids, hidden_states, labels, images, sam3_precomputed_masks_file, zero):
+        """override dino_loss/gist_dino_loss with FULL-FIELD reconstruction over the batch."""
+        if not self.field_recon:
             return
         dinos, gdinos, n = [], [], 0.0
         for si in range(int(input_ids.size(0))):
@@ -1011,9 +1007,9 @@ class SamBranch(nn.Module):
             ipaths = self._resolve_sample_image_paths(_imgref)
             lbl = labels[si] if labels is not None and si < len(labels) else None
             mf = sam3_precomputed_masks_file[si] if (sam3_precomputed_masks_file is not None and si < len(sam3_precomputed_masks_file)) else None
-            # One (block, image) pair per image. Single-image rows run exactly the old single pass.
+            # One (block, image) pair per image.
             for _k, imgp in enumerate(ipaths):
-                dl, gl, act = self._v80_field_losses(
+                dl, gl, act = self._field_losses(
                     input_ids[si], hidden_states[si], lbl, imgp, mf,
                     block_idx=_k, with_object_dino=(_k == 0),
                 )
@@ -1023,16 +1019,16 @@ class SamBranch(nn.Module):
             g = torch.stack(gdinos).mean()
             losses["gist_dino_loss"] = g
             losses["gist_dino_active"] = zero + n
-            losses["v80_gdino_field_loss"] = g.detach()
+            losses["gdino_field_loss"] = g.detach()
             _d = [x for x in dinos if float(x) != 0.0]
             if _d:
                 dm = torch.stack(_d).mean()
                 losses["dino_loss"] = dm
                 losses["dino_active"] = zero + float(len(_d))
-                losses["v80_dino_field_loss"] = dm.detach()
+                losses["dino_field_loss"] = dm.detach()
 
     def _load_object_masks_grid(self, masks_file, gh, gw):
-        """v80 per-object dino: load the sample's SAM object masks (the SAME file that
+        """per-object dino: load the sample's SAM object masks (the SAME file that
         `sam3_precomputed_masks_file` points to, a full path with `masks_concat[N,256,256]`) and
         downsample to the [gh,gw] DINO patch grid. Returns soft coverage weights [N,gh,gw] in [0,1],
         or None. The N masks are 1:1 (and in order) with the emitted <|dino_pad|> spans."""
@@ -1052,7 +1048,7 @@ class SamBranch(nn.Module):
         return g
 
     def _extract_dino_field_pads(self, input_ids_row, hidden_states_row):
-        """v80 per-object dino: the RAW 4 <|dino_pad|> hiddens for each dino span (between
+        """per-object dino: the RAW 4 <|dino_pad|> hiddens for each dino span (between
         <|dino_start|> and <|dino_end|>), in emission order. Returns a list of [4,H] tensors."""
         sid, pid, eid = self.dino_start_token_id, self.dino_pad_token_id, self.dino_end_token_id
         if sid is None or eid is None:
@@ -1071,7 +1067,7 @@ class SamBranch(nn.Module):
                 i += 1
         return out
 
-    def _v80_masked_field_recon(self, Zk, Y, w):
+    def _masked_field_recon(self, Zk, Y, w):
         """Masked global+residual recon of one object's field region. Zk:[1,4,H] raw dino hiddens,
         Y:[P,D] full DINO field, w:[P] soft mask weights. Direction-only (Z_dec) for stability."""
         import torch.nn.functional as _F
@@ -1087,15 +1083,13 @@ class SamBranch(nn.Module):
         resid_cos = (w * rc).sum() / (w.sum() + 1e-6)               # mask-weighted residual cosine
         return 0.5 * (1.0 - global_cos) + 1.0 * (1.0 - resid_cos)
 
-    def _v80_field_losses(self, input_ids_row, hidden_states_row, labels_row, image_path, masks_file=None,
+    def _field_losses(self, input_ids_row, hidden_states_row, labels_row, image_path, masks_file=None,
                           block_idx: int = 0, with_object_dino: bool = True):
-        """v80: reconstruct the DINOv2 field from the 4 gdino tokens (FULL field) + optional per-object
-        dino masked-field recon (Δ2). Returns (dino_field_loss, gdino_field_loss, active).
+        """reconstruct the DINOv2 field from the 4 gdino tokens (FULL field) + optional per-object
+        dino masked-field recon. Returns (dino_field_loss, gdino_field_loss, active).
 
-        `block_idx` selects which gdino block supervises this image. It used to be hardwired to the
-        first four <|gdino_pad|> positions in the sequence against images[0], so on a multi-image
-        sample every block after the first had no teacher at all -- the model could satisfy the loss
-        with one averaged field, which is what the probe saw (best-minus-second-best residual 0.023).
+        `block_idx` selects which gdino block supervises this image: on a multi-image sample each
+        block is supervised by its own image's field.
         """
         dev = hidden_states_row.device
         zero = hidden_states_row.new_zeros(())
@@ -1106,16 +1100,16 @@ class SamBranch(nn.Module):
         target = fld.reshape(gh * gw, D).to(dev).unsqueeze(0)      # [1,P,D]
         gdino_loss = zero
         active = zero
-        # gdino-slot extraction. Default: the <|gdino_pad|> id (4 identical carriers). DISTINCT mode:
-        # take the 4 positions BETWEEN <|gdino_start|> and <|gdino_end|> (robust to distinct pad ids
-        # <|gdino_pad_1..4|>), so the ablation's 4 distinct learned slot tokens are read correctly.
+        # gdino pad extraction. Default: the positions of the single <|gdino_pad|> id. DISTINCT mode:
+        # take the positions BETWEEN <|gdino_start|> and <|gdino_end|>, which also works with the
+        # distinct pad ids <|gdino_pad_1..16|>.
         Z = None
-        if (os.environ.get("COMT_V80_DISTINCT_PADS") or (self.gdino_ids and isinstance(self.gdino_ids[1], (tuple, list)))) and self.gdino_ids and self.gdino_ids[0] is not None:   # g16: a pad-id SET always uses the bracket path
+        if (os.environ.get("COMT_GDINO_DISTINCT_PADS") or (self.gdino_ids and isinstance(self.gdino_ids[1], (tuple, list)))) and self.gdino_ids and self.gdino_ids[0] is not None:   # a pad-id SET always uses the bracket path
             gstart_id, _, gend_id = self.gdino_ids
             sp = (input_ids_row == int(gstart_id)).nonzero(as_tuple=False).flatten()
             ep = (input_ids_row == int(gend_id)).nonzero(as_tuple=False).flatten()
-            # g16: ALL K pads between the block_idx-th <|gdino_start|> and its <|gdino_end|> (K=16 for the
-            # g16 data with <|gdino_pad_1..16|>, K=4 for the old data); the field decoder is K-agnostic.
+            # ALL K pads between the block_idx-th <|gdino_start|> and its <|gdino_end|> (K=16 with
+            # <|gdino_pad_1..16|>, K=4 with a single <|gdino_pad|>); the field decoder is K-agnostic.
             if int(sp.numel()) > int(block_idx):
                 s0 = int(sp[int(block_idx)]); _after = ep[ep > s0]
                 e0 = int(_after[0]) if int(_after.numel()) else -1
@@ -1134,12 +1128,12 @@ class SamBranch(nn.Module):
             # Decomposed objective. target = global mean mu + spatial residual R.
             #   L = lam_g*(1-cos(mu_hat,mu)) + lam_r*(Huber(R*_hat,R*) + 0.25*(1-cos(R*_hat,R*)))
             #       + lam_p*InfoNCE_positional   ; R* = per-feature-std-standardized residual (stopgrad).
-            # ALWAYS ON when v80_field_recon (this fn only runs then). The Z_dec unit-RMS stabilization
-            # (below) is MANDATORY for real runs -- the old raw-Z path ran the residual stream to ~1e6.
-            # v80_loss_mode selects the terms: rawcos | gc_rc | gc_rc_huber | gc_rc_huber_pos | full.
+            # ALWAYS ON when field_recon (this fn only runs then). The Z_dec unit-RMS stabilization
+            # (below) keeps the loss invariant to the hidden-state norm.
+            # field_loss_mode selects the terms: rawcos | gc_rc | gc_rc_huber | gc_rc_huber_pos | full.
             # The released config uses gc_rc.
             import torch.nn.functional as _F
-            mode = getattr(self, "v80_loss_mode", None) or "gc_rc"
+            mode = getattr(self, "field_loss_mode", None) or "gc_rc"
             lam_g, lam_r, lam_p, alpha = 0.5, 1.0, 0.1, 0.25
             # STABILITY: direction-only slot hiddens to the decoder (unit-RMS) -> loss invariant to
             # hidden magnitude, killing the norm-inflation runaway. Raw Z kept for slot diagnostics.
@@ -1175,9 +1169,9 @@ class SamBranch(nn.Module):
                     L_pos = _F.cross_entropy(logits, torch.zeros(Pn, dtype=torch.long, device=rh.device))
                     L = L + lam_p * L_pos
                 gdino_loss = L
-        # ---- Δ2: per-object DINO masked-field reconstruction (shared field, mask-selected patches) ----
+        # ---- per-object DINO masked-field reconstruction (shared field, mask-selected patches) ----
         dino_loss = zero
-        if with_object_dino and getattr(self, "v80_dino_field_recon", False) and self.dino_field_decoder is not None:
+        if with_object_dino and getattr(self, "dino_field_recon", False) and self.dino_field_decoder is not None:
             Yflat = fld.reshape(gh * gw, D).to(dev)                  # [P,D] shared field
             grids = self._load_object_masks_grid(masks_file, gh, gw)  # [Nm,gh,gw] or None
             pads = self._extract_dino_field_pads(input_ids_row, hidden_states_row)  # list [4,H]
@@ -1187,7 +1181,7 @@ class SamBranch(nn.Module):
                     w = grids[k].reshape(gh * gw).to(dev)            # [P] soft coverage
                     if float(w.sum()) < 1e-3:
                         continue
-                    losses_k.append(self._v80_masked_field_recon(pads[k].unsqueeze(0), Yflat, w))
+                    losses_k.append(self._masked_field_recon(pads[k].unsqueeze(0), Yflat, w))
                 if losses_k:
                     dino_loss = torch.stack(losses_k).mean()
         return dino_loss, gdino_loss, active
@@ -1255,11 +1249,8 @@ class SamBranch(nn.Module):
         """Same scan as `_extract_gist_pads`, but one tensor per <start>..<end> span instead of
         every span's pads concatenated.
 
-        Concatenating was harmless while every sample had exactly one image. On a multi-image
-        sample it is the bug: the teacher is loaded for images[0] only and `_gist_pair` trims to
-        min(n_pads, 4), so the first block gets image 0's supervision and every later block gets
-        none -- the model was free to make one averaged field serve all the images, which is what
-        the multi-image probe measured (best-minus-second-best residual 0.023).
+        On a multi-image sample each block is supervised by its own image's teacher, so the spans
+        have to stay apart.
         """
         start_id, pad_id, end_id = (ids if ids is not None else (None, None, None))
         if pad_id is None or start_id is None or end_id is None:
@@ -1320,7 +1311,7 @@ class SamBranch(nn.Module):
                            gist_da_pads=None, gist_da_tgts=None, gist_da_ids=None,
                            gist_lvl_pads=None, gist_lvl_fields=None, gist_lvl_maps=None,
                            gist_dpt_pads=None, gist_dpt_maps=None):
-        """v50 GLOBAL-GIST losses. gdino is always InfoNCE. gdepth is InfoNCE (default) OR v63 depth
+        """GLOBAL-GIST losses. gdino is always InfoNCE. gdepth is InfoNCE (default) OR depth
         RECONSTRUCTION (gdepth_head_mode='reconstruct'). Written into `losses` in place. MUST run on
         EVERY sample -- gist supervision is independent of whether the sample has SAM masks."""
         # ---- gdino: InfoNCE (unchanged) ----
@@ -1331,7 +1322,7 @@ class SamBranch(nn.Module):
         else:
             losses["gist_dino_loss"] = self._ddp_safe_zero_loss(zero)
             losses["gist_dino_active"] = zero.clone()
-        # ---- gdepth: v64 da_native (per-level cross-image InfoNCE to pooled DepthAnything levels) ----
+        # ---- gdepth: da_native (per-level cross-image InfoNCE to pooled DepthAnything levels) ----
         if self.enable_gist_head and self._gdepth_use_da and self.gdepth_da_aligner is not None:
             # DDP-SAFE: the aligner's per-level all_gather is a COLLECTIVE -> every rank must enter it the
             # same number of times with the SAME shape, even on micro-batches with NO depth sample (else the
@@ -1396,7 +1387,7 @@ class SamBranch(nn.Module):
                 _dummy = sum(p.sum() for p in self.gdepth_recon_head.parameters()) * 0.0
                 losses["gist_depth_loss"] = self._ddp_safe_zero_loss(zero) + _dummy
                 losses["gist_depth_active"] = zero.clone()
-        # ---- gdepth: v83 dpt_recon (4 tokens -> patch fields -> FROZEN DPT decoder -> depth) ----
+        # ---- gdepth: dpt_recon (4 tokens -> patch fields -> FROZEN DPT decoder -> depth) ----
         if self.enable_gist_head and self._gdepth_use_dpt and self.gdepth_dpt_head is not None:
             if gist_dpt_pads:
                 terms = [self.gdepth_dpt_head.loss(p_, m_) for p_, m_ in zip(gist_dpt_pads, gist_dpt_maps)]
@@ -1406,7 +1397,7 @@ class SamBranch(nn.Module):
                 _dummy = sum(p_.sum() for p_ in self.gdepth_dpt_head.parameters() if p_.requires_grad) * 0.0
                 losses["gist_depth_loss"] = self._ddp_safe_zero_loss(zero) + _dummy
                 losses["gist_depth_active"] = zero.clone()
-        # ---- gdepth: v80 level_recon (token j -> DA level j -> dense response -> depth map) ----
+        # ---- gdepth: level_recon (token j -> DA level j -> dense response -> depth map) ----
         # In dual_da_level this is NOT an elif: both objectives run and their losses are summed.
         # da_native contains an all_gather, so it must stay rank-uniform -- it is evaluated first,
         # unconditionally, and this block only ADDS to whatever it wrote.
@@ -1482,16 +1473,16 @@ class SamBranch(nn.Module):
         gist_dt: list[torch.Tensor] = []
         gist_ps: list[torch.Tensor] = []  # global-depth gist student/teacher (infonce mode)
         gist_pt: list[torch.Tensor] = []
-        gist_recon_pads: list[torch.Tensor] = []   # v63 reconstruct mode: raw <gdepth> pad hiddens [4,H]
-        gist_recon_maps: list[torch.Tensor] = []   # v63 reconstruct mode: target depth map [32,32]
-        gist_da_pads: list[torch.Tensor] = []      # v64 da_native: raw <gdepth> pad hiddens [4,H]
-        gist_da_tgts: list[torch.Tensor] = []      # v64 da_native: pooled DepthAnything levels [4,1024]
-        gist_da_ids: list[int] = []                # v64 da_native: STABLE per-image id (false-neg mask)
-        gist_lvl_pads: list[torch.Tensor] = []     # v80 level_recon: raw <gdepth> pad hiddens [4,H]
-        gist_lvl_fields: list[torch.Tensor] = []   # v80 level_recon: dense per-level DA field [4,gh,gw,D]
-        gist_lvl_maps: list[torch.Tensor] = []     # v80 level_recon: target depth map [32,32]
-        gist_dpt_pads: list[torch.Tensor] = []     # v83 dpt_recon: raw <gdepth> pad hiddens [4,H]
-        gist_dpt_maps: list[torch.Tensor] = []     # v83 dpt_recon: target depth map [32,32]
+        gist_recon_pads: list[torch.Tensor] = []   # reconstruct mode: raw <gdepth> pad hiddens [4,H]
+        gist_recon_maps: list[torch.Tensor] = []   # reconstruct mode: target depth map [32,32]
+        gist_da_pads: list[torch.Tensor] = []      # da_native: raw <gdepth> pad hiddens [4,H]
+        gist_da_tgts: list[torch.Tensor] = []      # da_native: pooled DepthAnything levels [4,1024]
+        gist_da_ids: list[int] = []                # da_native: STABLE per-image id (false-neg mask)
+        gist_lvl_pads: list[torch.Tensor] = []     # level_recon: raw <gdepth> pad hiddens [4,H]
+        gist_lvl_fields: list[torch.Tensor] = []   # level_recon: dense per-level DA field [4,gh,gw,D]
+        gist_lvl_maps: list[torch.Tensor] = []     # level_recon: target depth map [32,32]
+        gist_dpt_pads: list[torch.Tensor] = []     # dpt_recon: raw <gdepth> pad hiddens [4,H]
+        gist_dpt_maps: list[torch.Tensor] = []     # dpt_recon: target depth map [32,32]
         decode_sam_slot = getattr(self.backbones, "decode_sam3_with_visual_prompt_embeddings", None)
         if decode_sam_slot is None:
             decode_sam_slot = getattr(self.backbones, "decode_sam3_with_token_embeddings", None)
@@ -1500,7 +1491,7 @@ class SamBranch(nn.Module):
 
         for sample_idx in range(int(input_ids.size(0))):
             sample_labels = labels[sample_idx] if labels is not None else None
-            # v50 global-gist supervision: project gdino/gdepth pad hiddens, align to precomputed teachers.
+            # global-gist supervision: project gdino/gdepth pad hiddens, align to precomputed teachers.
             if self.enable_gist_head:
                 _ir, _hr = input_ids[sample_idx], hidden_states[sample_idx]
                 _imgref = images[sample_idx] if images is not None and sample_idx < len(images) else None
@@ -1527,7 +1518,7 @@ class SamBranch(nn.Module):
                         gist_da_tgts.append(torch.as_tensor(_gda_t, device=_hr.device))
                         gist_da_ids.append(int(hashlib.md5(str(_ipath).encode()).hexdigest()[:12], 16) % (2**31) if _ipath else 0)
                 if self._gdepth_use_dpt and self.gdepth_dpt_head is not None:
-                    # v83 needs ONLY the 4 hiddens + the [32,32] teacher map -- no dense field file.
+                    # dpt_recon needs ONLY the 4 hiddens + the [32,32] teacher map -- no dense field file.
                     _pads = self._extract_gist_pads(_ir, _hr, sample_labels, self.gdepth_ids)
                     if _pads is not None and _gm_t is not None and int(_pads.shape[0]) >= 4:
                         gist_dpt_pads.append(_pads[:4])
@@ -1731,7 +1722,7 @@ class SamBranch(nn.Module):
             self._apply_gist_losses(output, gist_ds, gist_dt, gist_ps, gist_pt, zero, gist_recon_pads, gist_recon_maps, gist_da_pads, gist_da_tgts, gist_da_ids,
                                  gist_lvl_pads, gist_lvl_fields, gist_lvl_maps,
                                  gist_dpt_pads, gist_dpt_maps)
-            self._apply_v80_field_losses(output, input_ids, hidden_states, labels, images, sam3_precomputed_masks_file, zero)
+            self._apply_field_losses(output, input_ids, hidden_states, labels, images, sam3_precomputed_masks_file, zero)
             return output
 
         losses = compute_sam_alignment_loss(
@@ -1761,7 +1752,7 @@ class SamBranch(nn.Module):
         self._apply_gist_losses(losses, gist_ds, gist_dt, gist_ps, gist_pt, zero, gist_recon_pads, gist_recon_maps, gist_da_pads, gist_da_tgts, gist_da_ids,
                                  gist_lvl_pads, gist_lvl_fields, gist_lvl_maps,
                                  gist_dpt_pads, gist_dpt_maps)
-        self._apply_v80_field_losses(losses, input_ids, hidden_states, labels, images, sam3_precomputed_masks_file, zero)
+        self._apply_field_losses(losses, input_ids, hidden_states, labels, images, sam3_precomputed_masks_file, zero)
         return losses
 
 

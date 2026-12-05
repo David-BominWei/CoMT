@@ -118,7 +118,7 @@ class CoMTTrainerMixin:
                       [k for k in ("g_gdino", "g_gdepth", "s_local", "accuracy", "format", "ability") if k not in nt]
             if missing:
                 raise KeyError(f"missing {missing} (the actor ships comt_q_* with COMT_AUX=1)")
-            from comt_rl.grounding_v2 import LAM_D, LAM_G, LAM_L, MATH_LIKE_DOMAINS, Q_D, Q_G, RHO_MIN
+            from comt_rl.grounding_quality import LAM_D, LAM_G, LAM_L, MATH_LIKE_DOMAINS, Q_D, Q_G, RHO_MIN
             lam_g, lam_d, rho = float(cg.get("lam_g", LAM_G)), float(cg.get("lam_d", LAM_D)), float(cg.get("rho_min", RHO_MIN))
             lam_l = float(cg.get("lam_l", LAM_L))
             qg_lo, qg_hi = float(cg.get("q_g_lo", Q_G[0])), float(cg.get("q_g_hi", Q_G[1]))
@@ -133,7 +133,7 @@ class CoMTTrainerMixin:
             f = (flt("format") > 0).float()
             m = torch.tensor([str(a) not in MATH_LIKE_DOMAINS for a in nt["ability"]], dtype=torch.float32)
             fin = torch.tensor([not bool(t) for t in nt["truncated"]], dtype=torch.float32) if "truncated" in nt else torch.ones(n)
-            top_g = lam_g * (1.0 - rho) * gg * kappa(qg, qg_lo, qg_hi) * c     # the gdino reconstruction top-up needs a correct answer (user 05:05)
+            top_g = lam_g * (1.0 - rho) * gg * kappa(qg, qg_lo, qg_hi) * c     # the gdino reconstruction top-up needs a correct answer
             top_d = lam_d * (1.0 - rho) * gd * kappa(qd, qd_lo, qd_hi) * c * m
             top_l = lam_l * (1.0 - rho) * sl * ql.nan_to_num(0.0).clamp(0.0, 1.0) * c * m   # kappa_loc already in [0,1]
             topup = f * fin * (top_g + top_d + top_l)
@@ -196,7 +196,7 @@ class CoMTTrainerMixin:
         return self._comt_visual_ids_cache.to(device)
 
     def _comt_opd_ids(self, device):
-        """[OPD v2] cached id sets for the mask rules: sentence-end tokens (text ends in . ! ? -- short and not a number -- or
+        """[OPD] cached id sets for the mask rules: sentence-end tokens (text ends in . ! ? -- short and not a number -- or
         holds a newline), tokens whose text starts with a digit (a dot right before one is a decimal point), and the global-block
         end tokens. One pass over the vocabulary (~0.5 s), done once."""
         if not hasattr(self, "_comt_opd_ids_cache"):
@@ -218,7 +218,7 @@ class CoMTTrainerMixin:
         (actor_rollout_ref.ref.model.path): response tokens of prompts whose ability is in comt.opd.domains, minus every
         visual token and every guard-forced token. Writes batch.batch["opd_mask"] (dp_actor restricts the KL loss to it)
         and returns metrics, including the student-teacher k3 gap on those tokens. Off unless comt.opd.enable.
-        v2  -- the teacher never saw the CoMT narration, so the KL also skips it:
+        The teacher never saw the CoMT narration, so the KL also skips it:
           comt.opd.start_after_global (default true): the term starts after the sentence that holds the LAST global block
             (gdino/gdepth end), so the opening template ("Scene survey: <gdino> Near-to-far: <gdepth> ...") is never pulled
             toward plain text; a response without a global block starts at its first token;
@@ -236,7 +236,7 @@ class CoMTTrainerMixin:
             resp = batch.batch["responses"]; dev = resp.device
             rm = batch.batch["response_mask"].bool() if "response_mask" in batch.batch else batch.batch["attention_mask"][:, -resp.shape[1]:].bool()
             # real response tokens incl. the guard-forced ones: comt.mask_forced_tokens zeroes response_mask at every forced token
-            # (pads AND the gdino/gdepth end tags) before this runs, so the global-block search must not use rm (fix)
+            # (pads AND the gdino/gdepth end tags) before this runs, so the global-block search must not use rm
             am = batch.batch["attention_mask"][:, -resp.shape[1]:].bool() if "attention_mask" in batch.batch else rm
             dom = torch.tensor([str(a) in domains for a in batch.non_tensor_batch["ability"]], dtype=torch.bool, device=dev)
             vis = torch.isin(resp, self._comt_visual_ids(dev)) | torch.isin(resp, self._comt_forced_ids(dev))
@@ -426,7 +426,7 @@ class CoMTTrainerMixin:
         """[tok-adv] Local credit for the visual tokens: the actor's old-log-prob pass scored every span at its START token
         (comt_q_tok: SAM 0.5+0.5*kappa_mask or -1 for junk; gdino kappa_g; gdepth kappa_d; comt_q_tok_type 1/2/3). For each
         prompt group and token type the scores are centred on the group mean and lam * z is ADDED to the advantage at that
-        token, so the policy learns which spans were good without any push on how many to emit. v2 :
+        token, so the policy learns which spans were good without any push on how many to emit.
         z is the within-group z-score clipped to +-comt.tok_adv_clip (default 1), so every channel can reach +-lam whatever
         its raw spread (gdino's kappa differences are ~0.03 at the current quality, SAM's junk-vs-grounded ~1);
         comt.tok_adv_standardize=false restores the raw centring lam * (q - mean).
@@ -441,7 +441,7 @@ class CoMTTrainerMixin:
                 raise KeyError(f"missing {missing} (the actor ships comt_q_tok with COMT_TOK_ADV=1)")
             standardize = bool(comt_cfg.get("tok_adv_standardize", True)); clip = float(comt_cfg.get("tok_adv_clip", 1.0) or 1.0)
             split = bool(comt_cfg.get("sam_split", False))   # SAM split: no SAM z-credit / junk floor; <|sam_start|> gets alpha*A_task + beta*A_use below
-            from comt_rl.grounding_v2 import MATH_LIKE_DOMAINS
+            from comt_rl.grounding_quality import MATH_LIKE_DOMAINS
             q = batch.batch["comt_q_tok"].float().cpu(); tt = batch.batch["comt_q_tok_type"].cpu()
             adv = batch.batch["advantages"]; n_rows, rl = q.shape
             rm = (batch.batch["response_mask"] if "response_mask" in batch.batch else batch.batch["attention_mask"][:, -rl:]).bool().cpu()
@@ -466,9 +466,9 @@ class CoMTTrainerMixin:
                     vals = torch.tensor([max(float(q[i, p]), -1.0) for i, p in g]); mu = vals.mean()   # -2 (decoded-mask junk) counts as junk (-1) here
                     if float((vals - mu).abs().max()) < 1e-6:
                         continue
-                    if standardize:   # [tok-adv v2] z-score within the group and channel, clipped
+                    if standardize:   # [tok-adv] z-score within the group and channel, clipped
                         z = ((vals - mu) / (vals.std(unbiased=False) + 1e-6)).clamp(-clip, clip)
-                    else:             # original raw centring
+                    else:             # raw centring
                         z = vals - mu
                     for (i, p), v in zip(g, z):
                         add[i, p] = lam * float(v); n_used += 1
@@ -583,7 +583,7 @@ class CoMTTrainerMixin:
         ends, <point_end>, and <|endoftext|> (the guard's forced stop of a repetition loop; the model's own end token is
         <|im_end|>). CoMT token set: <|gdino_pad_1..16|>; <|sam_end|> vs <|sam_empty|> is the policy's own
         choice under COMT_SAM_EMPTY_MODE=choice (both stay in the loss), forced under never (end) / threshold (both).
-        Names the tokenizer lacks are skipped, so the same code serves the v92 (20-token) and v94 (27-token) models."""
+        Names the tokenizer lacks are skipped."""
         if not hasattr(self, "_comt_forced_ids_cache"):
             import os
             mode = os.environ.get("COMT_SAM_EMPTY_MODE", "choice")

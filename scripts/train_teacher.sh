@@ -1,5 +1,5 @@
 #!/bin/bash
-# Stage 2: pure Vero RL from Qwen3-VL-4B-Instruct (experiment VERO_I_gspoDS_kl_600).
+# Stage 2: pure Vero RL from Qwen3-VL-4B-Instruct (run name vero_teacher).
 # Step 250 is the OPD teacher (Vero-I) for the CoMT RL stages and the RL control row of the paper.
 #
 #   GPUS=0,1,2,3 MODEL_PATH=<Qwen3-VL-4B-Instruct> COMT_DATA_DIR=<vero_subset dir> COMT_OUTPUT_DIR=<out> \
@@ -21,7 +21,7 @@ export MODEL_PATH COMT_OUTPUT_DIR
 export TRAIN_FILES=${TRAIN_FILES:-$COMT_DATA_DIR/vero_subset_nojudge_v2_train.verl.jsonl}
 export VAL_FILES=${VAL_FILES:-$COMT_DATA_DIR/vero_subset_nojudge_v2_val_small.verl.jsonl}
 export IMAGE_ROOT=${IMAGE_ROOT:-$COMT_DATA_DIR}
-export TRAINER_EXPERIMENT_NAME=${EXP:-VERO_I_gspoDS_kl_600}
+export TRAINER_EXPERIMENT_NAME=${EXP:-vero_teacher}
 export VLLM_USE_V1=1 RAY_DEDUP_LOGS=0 WANDB_MODE=${WANDB_MODE:-offline}
 N=$(echo "${GPUS//,/ }" | wc -w)
 

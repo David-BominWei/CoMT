@@ -1,7 +1,7 @@
 """Per-span object phrase extraction for CoMT local grounding spans.
 
-A CoMT rollout grounds objects with `<|sam_start|>pad x4<|sam_end|>` (v94: or `<|sam_start|>pad x4<|sam_empty|>` when the
-model looked for an object and found none; v92 and older also emit a `<|dino_*|>` span per object). The object is named in the surrounding text ("Searching for a zebra, I find [SAM][DINO], a zebra lying
+A CoMT rollout grounds objects with `<|sam_start|>pad x4<|sam_end|>` (or `<|sam_start|>pad x4<|sam_empty|>` when the
+model looked for an object and found none). The object is named in the surrounding text ("Searching for a zebra, I find [SAM], a zebra lying
 ..."). We replace each sam span by a marker [OBJk] and ask a text LLM for the referenced object as a short noun phrase
 (SAM3 text prompt), or null when the span refers to no specific object ("Surveying the scene: [SAM]").
 """
@@ -9,7 +9,7 @@ import json
 import re
 
 # CoMT token set: gdino pads are <|gdino_pad_1..16|>, and a SAM span may close on <|sam_empty|> instead of
-# <|sam_end|> ("looked, found nothing"); the legacy single-pad / <|dino_*|> layouts still match for the v92/v93 models.
+# <|sam_end|> ("looked, found nothing"); the single-pad / <|dino_*|> layouts of earlier checkpoints still match.
 SPAN_RE = {c: re.compile(re.escape(f"<|{c}_start|>") + r"(?:" + re.escape(f"<|{c}_pad") + r"(?:_\d+)?\|>)+" + re.escape(f"<|{c}_end|>"))
            for c in ("dino", "gdino", "gdepth")}
 SPAN_RE["sam"] = re.compile(r"<\|sam_start\|>(?:<\|sam_pad\|>)+(?P<close><\|sam_end\|>|<\|sam_empty\|>)")

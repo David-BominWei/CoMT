@@ -136,7 +136,7 @@ def _build_anchor_supervisor(model, tokenizer, finetuning_args) -> AnchorSupervi
             enable_gist_head=bool(getattr(finetuning_args, "enable_gist_head", False)),
             gdino_token_ids=(
                 _get_token_id_if_present(tokenizer, "<|gdino_start|>"),
-                # g16: a tuple of every gdino pad id when the tokenizer has <|gdino_pad_1..N|> (distinct
+                # a tuple of every gdino pad id when the tokenizer has <|gdino_pad_1..N|> (distinct
                 # per-position pads); the single <|gdino_pad|> id otherwise. sam_branch matches pads with _eq_pad().
                 (lambda _ids: _ids[0] if len(_ids) == 1 else (tuple(_ids) if _ids else None))(
                     [i for i in [_get_token_id_if_present(tokenizer, "<|gdino_pad|>")]
@@ -150,15 +150,15 @@ def _build_anchor_supervisor(model, tokenizer, finetuning_args) -> AnchorSupervi
             ),
             global_gist_dir=getattr(finetuning_args, "global_gist_dir", None),
             cache_key_root=getattr(finetuning_args, "cache_key_root", "") or None,
-            v80_field_recon=bool(getattr(finetuning_args, "v80_field_recon", False)),
-            v80_loss_mode=str(getattr(finetuning_args, "v80_loss_mode", "gc_rc")),
-            v80_dino_field_recon=bool(getattr(finetuning_args, "v80_dino_field_recon", False)),
+            field_recon=bool(getattr(finetuning_args, "field_recon", False)),
+            field_loss_mode=str(getattr(finetuning_args, "field_loss_mode", "gc_rc")),
+            dino_field_recon=bool(getattr(finetuning_args, "dino_field_recon", False)),
             dino_field_dir=getattr(finetuning_args, "dino_field_dir", None) or None,
             gdepth_field_dir=getattr(finetuning_args, "gdepth_field_dir", None) or None,
             gdepth_level_loss_weight=getattr(finetuning_args, "gdepth_level_loss_weight", 1.0),
             gdepth_tokens_per_level=getattr(finetuning_args, "gdepth_tokens_per_level", 1),
-            v80_decoder_d_model=int(getattr(finetuning_args, "v80_decoder_d_model", 256)),
-            v80_decoder_layers=int(getattr(finetuning_args, "v80_decoder_layers", 2)),
+            field_decoder_d_model=int(getattr(finetuning_args, "field_decoder_d_model", 256)),
+            field_decoder_layers=int(getattr(finetuning_args, "field_decoder_layers", 2)),
             dino_field_loss_weight=float(getattr(finetuning_args, "dino_field_loss_weight", 1.0)),
             gdino_field_loss_weight=float(getattr(finetuning_args, "gdino_field_loss_weight", 1.0)),
             gdepth_head_mode=str(getattr(finetuning_args, "gdepth_head_mode", "infonce")),
@@ -181,7 +181,7 @@ def _build_anchor_supervisor(model, tokenizer, finetuning_args) -> AnchorSupervi
     _use_projection = bool(getattr(finetuning_args, "pointer_projection", False))
     if bool(getattr(finetuning_args, "enable_pointer_head", False)):
         if _use_projection:
-            # v70_fixed: feature-regression pointer. Build ONLY the projector (skip the classification
+            # feature-regression pointer. Build ONLY the projector (skip the classification
             # head so its params aren't unused under DDP find_unused_parameters).
             from .anchor_supervisor import PointerProjector
 

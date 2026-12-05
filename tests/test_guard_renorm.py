@@ -1,6 +1,6 @@
 """CPU-only checks of comt.guard_renorm: python -m unittest discover -s tests -p test_guard_renorm.py (needs torch).
 
-1. comt_rl.guard_rules replays the rollout guard (comt_rl.guard_v94, run here with vLLM and the tokenizer stubbed) exactly.
+1. comt_rl.guard_rules replays the rollout guard (comt_rl.span_guard, run here with vLLM and the tokenizer stubbed) exactly.
 2. renorm equals log_softmax / entropy over the guard-masked logits, gradients included.
 3. GuardRules refuses the random multi-image nudge, which it cannot replay.
 """
@@ -43,9 +43,9 @@ def load_guard():
     sys.modules["vllm.v1.sample.logits_processor"] = stub
     import transformers
     transformers.AutoTokenizer.from_pretrained = staticmethod(lambda *a, **k: Tok())
-    from comt_rl.guard_v94 import CoMTSpanGuardV94
+    from comt_rl.span_guard import CoMTSpanGuard
     cfg = types.SimpleNamespace(model_config=types.SimpleNamespace(tokenizer="stub"))
-    return CoMTSpanGuardV94(cfg, "cpu", False)
+    return CoMTSpanGuard(cfg, "cpu", False)
 
 
 def sample(guard, rng, loopy):

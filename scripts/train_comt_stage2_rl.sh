@@ -6,7 +6,7 @@
 #   MODEL_PATH=<policy HF dir>          rl1: servable copy of SFT checkpoint-400; rl2: the RL-1 step-100 policy
 #   COMT_HEADS_DIR=<heads dir>          rl1: heads of checkpoint-400; rl2: heads dir of the RL-1 step-100 heads
 #                                       Both come from scripts/export_checkpoint.sh (--sft-checkpoint for rl1,
-#                                       --rl-step <out>/checkpoints/COMTV96_opd_tokadv_from_ck400/global_step_100 for rl2).
+#                                       --rl-step <out>/checkpoints/comt_rl1/global_step_100 for rl2).
 #   COMT_OPD_TEACHER=<Vero-I step 250>  OPD teacher (scripts/train_teacher.sh)
 #   COMT_TEACHERS_DIR=<expert weights>  sam3/sam3.pt, dinov2-with-registers-large/, Depth-Anything-V2-Large/
 #   COMT_DATA_DIR=<vero_subset dir> COMT_OUTPUT_DIR=<out> OPENAI_API_KEY=<key> (or COMT_ENV_FILE=<.env with the key>) \
@@ -28,8 +28,8 @@ PHASE=${PHASE:?set PHASE=rl1 or PHASE=rl2}
 : "${COMT_DATA_DIR:?set COMT_DATA_DIR to the directory with the vero_subset jsonl files and images}"
 : "${COMT_OUTPUT_DIR:?set COMT_OUTPUT_DIR (checkpoints and logs go here)}"
 case "$PHASE" in
-  rl1) CONFIG=comt_rl1; EXP=${EXP:-COMTV96_opd_tokadv_from_ck400} ;;
-  rl2) CONFIG=comt_rl2; EXP=${EXP:-COMTV96_opd_decay_from_s100} ;;
+  rl1) CONFIG=comt_rl1; EXP=${EXP:-comt_rl1} ;;
+  rl2) CONFIG=comt_rl2; EXP=${EXP:-comt_rl2} ;;
   *) echo "PHASE must be rl1 or rl2" >&2; exit 1 ;;
 esac
 
@@ -42,7 +42,7 @@ export TRAINER_EXPERIMENT_NAME=$EXP
 CKD=$COMT_OUTPUT_DIR/checkpoints/$EXP
 N=$(echo "${GPUS//,/ }" | wc -w)
 
-# span guard (vLLM logits processor comt_rl.guard_v94:CoMTSpanGuardV94, set in the config)
+# span guard (vLLM logits processor comt_rl.span_guard:CoMTSpanGuard, set in the config)
 export COMT_GUARD_RL=1 COMT_SAM_EMPTY_MODE=choice COMT_N_GDINO_PADS=16
 export COMT_MAX_SPANS=32 COMT_POINT_BUDGET=24 COMT_NOREPEAT_NGRAM=4
 export COMT_MI_NUDGE_P=0 COMT_MI_NUDGE_BIAS=6 COMT_MI_NUDGE_WIN=24

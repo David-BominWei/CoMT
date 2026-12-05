@@ -1,6 +1,6 @@
 """The 27 tokens CoMT adds to the Qwen3-VL tokenizer, and the per-channel token-id table.
 
-The order of ADDED_TOKENS is the order passed to the tokenizer in SFT (`add_tokens` in the v96 SFT config).
+The order of ADDED_TOKENS is the order passed to the tokenizer in SFT (`add_tokens` in the SFT config).
 It decides the new token ids, so it must not change.
 """
 

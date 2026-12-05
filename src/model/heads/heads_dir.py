@@ -28,7 +28,7 @@ DEFAULT_HIDDEN_SIZE = 2560  # Qwen3-VL-4B
 
 
 def default_config(hidden_size=DEFAULT_HIDDEN_SIZE):
-    """The head architecture of the v94-v96 line (the field decoder is pad-count agnostic)."""
+    """The head architecture of the released checkpoints (the field decoder is pad-count agnostic)."""
     return {
         "hidden_size": int(hidden_size),
         "dino_feature_dim": 1024,

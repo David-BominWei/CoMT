@@ -1,14 +1,14 @@
-"""v80 — Latent field reconstruction from a small grounding-token bottleneck.
+"""Latent field reconstruction from a small grounding-token bottleneck.
 
-Principle (project_v80_design): a rich frozen SPATIAL teacher field (DINOv2 patch grid / DepthAnything
+Principle: a rich frozen SPATIAL teacher field (DINOv2 patch grid / DepthAnything
 levels) is the reconstruction target; the K (=4) grounding-token states are the ONLY bottleneck; a
 SHALLOW decoder with FIXED low-capacity positional queries recovers the full field. If the decoder is
-deep or the queries are high-capacity it leans on positional/dataset priors and under-uses the tokens
-(Δ4) — so every use ships with a real/shuffled/foreign/constant token-dependence check.
+deep or the queries are high-capacity it leans on positional/dataset priors and under-uses the tokens,
+so every use ships with a real/shuffled/foreign/constant token-dependence check.
 
 This module is teacher-agnostic: `d_token` = projected-token dim, `d_out` = teacher feature dim, `H,W`
 = teacher patch grid. Object-level (dino) vs global (gdino) is only a loss-masking choice, so both share
-one decoder class and one teacher field (Δ2).
+one decoder class and one teacher field.
 """
 from __future__ import annotations
 import math
@@ -18,7 +18,7 @@ import torch.nn.functional as F
 
 
 def sinusoidal_2d(H: int, W: int, dim: int, device=None, dtype=torch.float32) -> torch.Tensor:
-    """Fixed 2D sinusoidal positional grid -> [H*W, dim]. No learned per-position params (Δ4)."""
+    """Fixed 2D sinusoidal positional grid -> [H*W, dim]. No learned per-position params."""
     assert dim % 4 == 0, "dim must be divisible by 4 for 2D sin-cos"
     d = dim // 2
     yy, xx = torch.meshgrid(torch.arange(H, device=device), torch.arange(W, device=device), indexing="ij")
@@ -89,7 +89,7 @@ def field_recon_loss(pred: torch.Tensor, target: torch.Tensor,
 @torch.no_grad()
 def token_dependence_report(decoder: LatentFieldDecoder, Z: torch.Tensor, target: torch.Tensor,
                             mask: torch.Tensor | None = None, mode: str = "cosine") -> dict:
-    """Δ4 diagnostic: recon loss from REAL vs SHUFFLED(roll batch) vs FOREIGN(perm) vs CONSTANT(mean) tokens.
+    """Token-dependence diagnostic: recon loss from REAL vs SHUFFLED(roll batch) vs FOREIGN(perm) vs CONSTANT(mean) tokens.
     A healthy bottleneck has real << shuffled/foreign/constant. If real ~= constant the decoder collapsed to
     positional/dataset priors and must be shrunk. Returns losses + gap(real vs constant)."""
     training = decoder.training; decoder.eval()
@@ -110,7 +110,7 @@ def token_dependence_report(decoder: LatentFieldDecoder, Z: torch.Tensor, target
 if __name__ == "__main__":
     # Self-test: synthetic teacher field that TRULY depends on 4 tokens. A shallow decoder should
     # (a) learn to reconstruct, (b) show real << constant (token-dependence). Then verify an
-    # over-capacity decoder collapses toward priors (real ~= constant) -> validates the Δ4 guard.
+    # over-capacity decoder collapses toward priors (real ~= constant) -> validates the token-dependence check.
     torch.manual_seed(0)
     B, K, d_tok, d_out, H, W = 64, 4, 128, 64, 8, 8
     N = H * W
@@ -132,14 +132,14 @@ if __name__ == "__main__":
         print(f"[{tag}] d_model={d_model} layers={n_layers} | " +
               " ".join(f"{k}={v:.3f}" for k, v in rep.items()))
         return rep
-    print("=== v80 field_decoder self-test ===")
+    print("=== field_decoder self-test ===")
     shallow = train_and_report(64, 1, "shallow-good")
     # honest token-dependence = real << FOREIGN/SHUFFLED (random real tokens -> wrong field).
     assert shallow["real"] < 0.15, "shallow decoder failed to reconstruct token-dependent field"
     assert shallow["foreign"] - shallow["real"] > 0.03, "no token-dependence (real ~ foreign)"
     assert shallow["real"] < shallow["constant"], "tokens carry no more than the batch-mean prior"
     print("OK: shallow decoder reconstructs AND is token-dependent (real << foreign/shuffled/constant).")
-    # Δ4 guard demo: an OVER-capacity decoder leans more on priors -> foreign/constant recon IMPROVES
+    # Demo: an OVER-capacity decoder leans more on priors -> foreign/constant recon IMPROVES
     # (gap shrinks) i.e. it under-uses the tokens. We report it so the guard is visible, not assert it.
     big = train_and_report(512, 3, "over-capacity")
     print(f"guard: foreign-real gap  shallow={shallow['foreign']-shallow['real']:.3f} "

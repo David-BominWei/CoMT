@@ -1,6 +1,6 @@
 #!/bin/bash
 # Ablation, stage 2: the "pure" RL, 150 steps from the pure SFT checkpoint-400 with every CoMT token component off
-# (experiment NOTOK96_opd_from_ck400; config src/train/rl/configs/comt_pure.yaml). The policy is served as it is
+# (run name pure_rl; config src/train/rl/configs/comt_pure.yaml). The policy is served as it is
 # (the pure SFT saves no head tensors), so no export step is needed between the two stages.
 #
 #   GPUS=0,1,2,3 MODEL_PATH=<pure SFT checkpoint-400> COMT_OPD_TEACHER=<Vero-I step 250 HF dir> \
@@ -15,7 +15,7 @@ source "$ROOT/scripts/_paths.sh"   # relative paths -> absolute, before any cd
 : "${COMT_OPD_TEACHER:?set COMT_OPD_TEACHER to the Vero-I step-250 HF directory}"
 : "${COMT_DATA_DIR:?set COMT_DATA_DIR to the directory with the vero_subset jsonl files and images}"
 : "${COMT_OUTPUT_DIR:?set COMT_OUTPUT_DIR (checkpoints and logs go here)}"
-EXP=${EXP:-NOTOK96_opd_from_ck400}
+EXP=${EXP:-pure_rl}
 
 export COMT_RL_ROOT=$ROOT/src/train/rl
 export MODEL_PATH COMT_OPD_TEACHER COMT_OUTPUT_DIR

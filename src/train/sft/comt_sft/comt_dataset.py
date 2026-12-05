@@ -18,7 +18,7 @@ DEPTH_PAD_TOKEN = "<|depth_pad|>"
 DINO_START_TOKEN = "<|dino_start|>"
 DINO_END_TOKEN = "<|dino_end|>"
 DINO_PAD_TOKEN = "<|dino_pad|>"
-# v50 GLOBAL GIST tokens (whole-image summary read by the bottleneck's gist channel)
+# GLOBAL GIST tokens (whole-image summary read by the bottleneck's gist channel)
 GDINO_START_TOKEN = "<|gdino_start|>"
 GDINO_END_TOKEN = "<|gdino_end|>"
 GDINO_PAD_TOKEN = "<|gdino_pad|>"
@@ -828,7 +828,7 @@ class CoMTDataset(Dataset):
         has_nonempty_exact_seq = normalized_exact_seq is not None and len(normalized_exact_seq) > 0
         has_nonempty_seg_prompts = len(self._collect_prompt_texts_keep_order(sources.get("sam3_segmentation_prompts"))) > 0
 
-        # v86 <|sam_empty|>: a superclass-absent trace ships its span already rendered
+        # <|sam_empty|>: a superclass-absent trace ships its span already rendered
         # (<|sam_start|> + pads + <|sam_empty|>) and has nothing to segment, so it carries no mask
         # file, no exact-token sequence, no prompts and no task marker. Those rows are still labelled
         # SAM, so the strict gate below would reject them. trainer.py closes such a span through
@@ -989,7 +989,7 @@ class CoMTDataset(Dataset):
             new_content[0] = new_content[0].replace('<image>', '') # removed all
             new_content[0] = '<image>' * num_image_files + new_content[0] # add correct number at the beginning
 
-        # v49 pointer supervision: 1-based final-tag index per <point> occurrence (text order)
+        # pointer supervision: 1-based final-tag index per <point> occurrence (text order)
         # -> 0-based SAM-span ordinal, matching the order of the SAM spans in the text.
         pointer_targets = sources.get('v49_pointer_tag_idx')
         if isinstance(pointer_targets, list) and pointer_targets:

@@ -4,7 +4,7 @@ Stage 1, the SFT warm-up: LLaMA-Factory plus our `comt_sft` package (`stage: com
 
 - Launcher: `scripts/train_comt_stage1_warmup.sh`; the no-token ablation: `scripts/train_pure_stage1_warmup.sh`
   (same config with the token, head and bottleneck switches off, data stripped by `scripts/strip_visual_tokens.py`).
-- Config: `configs/comt_v96.yaml`.
+- Config: `configs/comt_sft.yaml`.
 - What is vendored and what we changed: `VENDORED.md`.
 
 ## Data
@@ -24,7 +24,7 @@ v80_dino_field/<key>.npz      per-image DINOv2 patch field, field[gh,gw,1024] fp
 
 The per-image caches are keyed by `md5(path of the image relative to COMT_SFT_DATA)[:16]`; the launcher passes
 `media_dir=$COMT_SFT_DATA` (relative paths in the json resolve from there) and `cache_key_root=$COMT_SFT_DATA`
-(`SAMBranch._cache_key`). With `cache_key_root` unset the key is the md5 of the path string as given, which is how the
+(`SamBranch._cache_key`). With `cache_key_root` unset the key is the md5 of the path string as given, which is how the
 original host's caches were keyed. The two field caches are deterministic functions of the images and the frozen
 experts (Depth-Anything-V2-Large levels 4/11/17/23 at 518 px, L2-normalised per patch; dinov2-with-registers-large):
 `COMT_TEACHERS_DIR=<weights> python scripts/build_sft_caches.py <COMT_SFT_DATA>` builds both (one GPU, about 40 min, can be

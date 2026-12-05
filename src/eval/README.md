@@ -24,7 +24,7 @@ into `$LMUData` (default `$COMT_EVAL_DIR/LMUData`). The judge key is `OPENAI_API
 | | setting |
 |---|---|
 | benchmarks | MMMU (val), MathVista (mini), CharXiv (reasoning, descriptive), MMStar, PerceptionBench, CV-Bench 2D / 3D, BLINK, RealWorldQA, V*, HRBench 4K / 8K, MME-RealWorld (official Lite split), MMT-Bench (val), HallusionBench |
-| server | native resolution, span guard `comt_rl.guard_v94:CoMTSpanGuardV94` (up to 32 spans, `<\|sam_empty\|>` as a choice), max model length 40960, no reasoning parser |
+| server | native resolution, span guard `comt_rl.span_guard:CoMTSpanGuard` (up to 32 spans, `<\|sam_empty\|>` as a choice), max model length 40960, no reasoning parser |
 | client | Vero's system prompt, temperature 1.0, top-p 0.95, top-k 20, 16384 new tokens; the answer is the text after `</think>`, inside `<answer>`; an unclosed `<think>` scores as no answer |
 | judge | gpt-4o-mini |
 

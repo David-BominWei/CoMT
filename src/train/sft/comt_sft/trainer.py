@@ -920,7 +920,7 @@ class CoMTTrainer(Seq2SeqTrainer):
             "gdepth_end": self._resolve_special_token_id("<|gdepth_end|>"),
             "gdepth_pad": self._resolve_special_token_id("<|gdepth_pad|>"),
         }
-        # g16: every gdino pad id (single <|gdino_pad|> and/or distinct <|gdino_pad_1..N|>) for CE masking.
+        # every gdino pad id (single <|gdino_pad|> and/or distinct <|gdino_pad_1..N|>) for CE masking.
         cached_ids["gdino_pads"] = tuple(i for i in [cached_ids.get("gdino_pad")]
                                          + [self._resolve_special_token_id(f"<|gdino_pad_{k}|>") for k in range(1, 65)] if i is not None)
         self._anchor_special_token_ids = cached_ids
@@ -943,7 +943,7 @@ class CoMTTrainer(Seq2SeqTrainer):
         return cached
 
     def _build_bottleneck_mask(self, input_ids, dtype=torch.float32):
-        """v50 HARD attention-topology bottleneck: 4D additive mask [B,1,T,T].
+        """HARD attention-topology bottleneck: 4D additive mask [B,1,T,T].
         Causal, PLUS reasoning/answer TEXT tokens cannot attend to raw IMAGE tokens — only image/gist/
         glimpse queries may read image keys. 0 = allowed, min = blocked. Returns None if no image tokens."""
         ids = self._bottleneck_token_ids()
@@ -954,9 +954,7 @@ class CoMTTrainer(Seq2SeqTrainer):
         is_img = (input_ids == ids["image"])                                 # [B,T] key is image
         # COMT_BN_IMG_KEEP_EVERY=N (N>=2): leave every N-th image token readable by TEXT, so the text
         # keeps a coarse spatial view of the picture while fine detail still has to arrive through the
-        # grounding tokens. Measured motivation: under the full block the only depth path to the text is
-        # the 4 <|gdepth_pad|> tokens, a ~340x compression of the 1369 patch tokens, and 3D-Depth tracks
-        # cumulative exposure at r=-0.885. 0/unset = block every image token (original v50 behaviour).
+        # grounding tokens. 0/unset = block every image token.
         _keep_every = int(os.environ.get("COMT_BN_IMG_KEEP_EVERY", "0") or 0)
         if _keep_every >= 2:
             _img_rank = is_img.cumsum(dim=1) - 1                              # index of each image token
@@ -970,17 +968,17 @@ class CoMTTrainer(Seq2SeqTrainer):
         # block[b,i,j] = BLOCKED image key j AND query i may not read image
         allow = causal.unsqueeze(0) & ~(is_blocked.unsqueeze(1) & (~can_read).unsqueeze(2))  # [B,T,T]
         # 50%-sample gating — a random Bernoulli(prob) subset gets the bottleneck; the rest get
-        # PLAIN causal (full image attention) so the model also learns to answer normally. prob=1.0 => v50.
+        # PLAIN causal (full image attention) so the model also learns to answer normally. prob=1.0 => every sample.
         prob = float(getattr(self.finetuning_args, "bottleneck_prob", 1.0) or 1.0)
-        # v73-sched: env-gated TRAPEZOID curriculum for the bottleneck rate — ramp low->peak over the
+        # env-gated TRAPEZOID curriculum for the bottleneck rate — ramp low->peak over the
         # first `peakfrac` of training, then peak->end over the rest. COMT_BOTTLENECK_SCHEDULE=trapezoid.
         if os.environ.get("COMT_BOTTLENECK_SCHEDULE") == "trapezoid":
             _gs = float(getattr(self.state, "global_step", 0) or 0)
             _ms = float(getattr(self.state, "max_steps", 0) or 0)
             if _ms > 0:
                 # COMT_BN_WARMUP_STEPS: hold the bottleneck OFF for the first N optimizer steps, then
-                # run the trapezoid over the REMAINING steps. Default 0 reproduces the old curve
-                # exactly (_pp collapses to _gs/_ms), so existing runs are unaffected.
+                # run the trapezoid over the REMAINING steps. With 0 the curve runs over all steps
+                # (_pp = _gs/_ms).
                 _ws = float(os.environ.get("COMT_BN_WARMUP_STEPS", "0") or 0)
                 _p0 = float(os.environ.get("COMT_BN_START", "0.3"))
                 _pk = float(os.environ.get("COMT_BN_PEAK", "1.0"))
@@ -1037,7 +1035,7 @@ class CoMTTrainer(Seq2SeqTrainer):
             end_idx += 1
             span_input_ids = seq_input_ids[start_pos : end_pos + 1]
             _pad_hit = (torch.isin(span_input_ids, torch.as_tensor(list(pad_id), device=span_input_ids.device, dtype=span_input_ids.dtype))
-                        if isinstance(pad_id, (tuple, list)) else (span_input_ids == pad_id))   # g16: pad-id set
+                        if isinstance(pad_id, (tuple, list)) else (span_input_ids == pad_id))   # pad-id set
             if not torch.any(_pad_hit):
                 continue
 
@@ -1062,7 +1060,7 @@ class CoMTTrainer(Seq2SeqTrainer):
             return labels
 
         token_ids = self._get_anchor_special_token_ids()
-        # g16m: the per-object <|depth_*|> span is retired (0 occurrences in the data; the tokens are no longer
+        # the per-object <|depth_*|> span is retired (0 occurrences in the data; the tokens are no longer
         # added), so only the SAM span is required; the depth mask below runs only when its tokens exist.
         required_tokens = (
             ("sam_start", "sam_end", "sam_pad"),
@@ -1099,7 +1097,7 @@ class CoMTTrainer(Seq2SeqTrainer):
                     end_id=token_ids["depth_end"],
                     pad_id=token_ids["depth_pad"],
                 )
-            # v51 global-gist spans: mask the pad interiors (carriers, forced at inference),
+            # global-gist spans: mask the pad interiors (carriers, forced at inference),
             # keep <gdino_start>/<gdino_end> supervised so the emission TRIGGER stays trained.
             for _g in ("gdino", "gdepth"):
                 if token_ids.get(f"{_g}_start") is not None and token_ids.get(f"{_g}_pad") is not None:
@@ -1132,7 +1130,7 @@ class CoMTTrainer(Seq2SeqTrainer):
         # the pointer-projection loss (no more objective clash / point-drift/loop). The <point>
         # OPENER keeps its emit-CE (model still learns WHEN to point); the high-entropy
         # text-resumption CE lives on <point_end>'s OWN next token, which stays supervised.
-        # Inert for non-v71 configs: _resolve_special_token_id returns None when the token is absent.
+        # Inert when the tokenizer has no <point_end>: _resolve_special_token_id returns None.
         pend_id = self._resolve_special_token_id("<point_end>")
         if pend_id is not None:
             _pend_hits = int((input_ids == pend_id).sum().item())
@@ -1264,7 +1262,7 @@ class CoMTTrainer(Seq2SeqTrainer):
         if model_type in {"qwen3_vl", "qwen3_vl_moe", "qwen2_5_vl"}:
             model_inputs = self._normalize_qwen_vl_inputs(model_inputs)
 
-        # v50 HARD attention-topology bottleneck: replace the 2D mask with a 4D additive mask so
+        # HARD attention-topology bottleneck: replace the 2D mask with a 4D additive mask so
         # reasoning/answer TEXT cannot attend to raw image tokens (only gist + glimpse tokens read image).
         if bool(getattr(self.finetuning_args, "enable_bottleneck_mask", False)) and model_inputs.get("input_ids") is not None:
             _bm = self._build_bottleneck_mask(model_inputs["input_ids"], dtype=next(model.parameters()).dtype)  # SDPA needs the additive mask in the query dtype (DeepSpeed bf16 has no autocast to hide an fp32 mask)
@@ -1386,7 +1384,7 @@ class CoMTTrainer(Seq2SeqTrainer):
         object_depth_weight = float(getattr(self.finetuning_args, "object_depth_weight", 0.0))
         anchor_dino_weight = float(getattr(self.finetuning_args, "anchor_dino_weight", 0.0))
         combined_anchor_loss = anchor_loss_weight * (anchor_sam_weight * anchor_out["sam_alignment_loss"])
-        # v86 <|sam_empty|>: spans that found nothing carry no mask, so the decoder loss above
+        # <|sam_empty|>: spans that found nothing carry no mask, so the decoder loss above
         # never sees them. This is their whole grounding signal; without it the pads before
         # <|sam_empty|> get shaped by CE alone and stay indistinguishable from the ones before
         # <|sam_end|>, which is exactly the decision inference has to make from them.
@@ -1444,8 +1442,7 @@ class CoMTTrainer(Seq2SeqTrainer):
                                 "loss/anchor_weighted_loss": combined_anchor_loss.item(),
                                 "loss/total_loss": loss.item(),
                                 "anchor/sam_active": anchor_out["sam_active"].item(),
-                                # ── v80-era channels (global/local DINO field recon, object depth,
-                                #    gdepth gist, projptr pointer) — added 2026-09-12 ──
+                                # ── global/local DINO field recon, object depth, gdepth gist, projected pointer ──
                                 "loss/gdino_field_recon": anchor_out.get("gist_dino_loss", text_ce_loss.new_zeros(())).item(),
                                 "loss/gdepth_field_recon": anchor_out.get("gist_depth_loss", text_ce_loss.new_zeros(())).item(),
                                 "loss/dino_object_recon": anchor_out.get("dino_loss", text_ce_loss.new_zeros(())).item(),

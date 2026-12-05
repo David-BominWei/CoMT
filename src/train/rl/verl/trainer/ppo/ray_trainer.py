@@ -478,7 +478,7 @@ class RayPPOTrainer(CoMTTrainerMixin):
                 image_paths.append(paths)
             images_to_dump = image_paths if any(path is not None for path in image_paths) else None
 
-            # 2026-10-23: the dict passed in holds the judge arrays captured BEFORE _balance_batch reordered the batch, and
+            # the dict passed in holds the judge arrays captured BEFORE _balance_batch reordered the batch, and
             # the judge's own "score" key (base task score) clobbered the dumped token_level_scores column. Take every
             # per-row key from the batch itself (same order as prompts/responses) and keep the base columns intact.
             n_rows = len(batch)
@@ -1021,7 +1021,7 @@ class RayPPOTrainer(CoMTTrainerMixin):
 
         metric_name is "seq_final_reward" (sum of token_level_rewards), "seq_reward" (sum of
         token_level_scores), or any per-sample key in non_tensor_batch (e.g. "accuracy").
-        [CoMT v2.8] uniform_quota > 0: also keep groups whose rollouts are ALL correct (metric >= 1) but differ in their
+        [CoMT] uniform_quota > 0: also keep groups whose rollouts are ALL correct (metric >= 1) but differ in their
         visual-token structure (counts of the start tokens in struct_ids per response), up to a share uniform_quota of
         the kept prompts. In those groups the advantage comes from the grounding terms alone, so the policy learns to
         ground (and to avoid junk) on prompts it already answers right. Returns (filtered batch, #prompts kept, #prompts seen).
@@ -1049,9 +1049,9 @@ class RayPPOTrainer(CoMTTrainerMixin):
             n_var = len(kept_uids)
             n_take = min(len(eligible), int(np.floor(uniform_quota / max(1e-6, 1.0 - uniform_quota) * n_var)))
             if uniform_spread and 0 < n_take < len(eligible):
-                # [v2.17, 2026-10-31] evenly spaced over the eligible list. The earliest-first pick put the uniform groups at the
-                # front of the batch, and the train batch is the first train_batch_size prompts of the kept ones, so 44% of the
-                # trained groups were uniform-correct instead of the 25% quota (50% in the first half of each batch).
+                # evenly spaced over the eligible list: the train batch is the first train_batch_size prompts of the
+                # kept ones, so where the uniform groups sit in the list decides how many of them are trained (an
+                # earliest-first pick puts them at the front).
                 pick = sorted({int(round(x)) for x in np.linspace(0, len(eligible) - 1, n_take)})
                 kept_uids |= {eligible[i] for i in pick}
             else:
@@ -1206,7 +1206,7 @@ class RayPPOTrainer(CoMTTrainerMixin):
                             batch, filter_groups_cfg.metric,
                             uniform_quota=float(comt_cfg_fg.get("uniform_correct_quota", 0.0) or 0.0),
                             struct_ids=self._comt_struct_ids() if float(comt_cfg_fg.get("uniform_correct_quota", 0.0) or 0.0) > 0 else None,
-                            uniform_spread=bool(comt_cfg_fg.get("uniform_spread", False)))   # v2.17
+                            uniform_spread=bool(comt_cfg_fg.get("uniform_spread", False)))
                         num_prompt_in_batch += n_kept
                         num_prompt_seen += n_seen
                         num_gen_batches += 1
@@ -1333,7 +1333,7 @@ class RayPPOTrainer(CoMTTrainerMixin):
                                     {k: np.array(v) for k, v in reward_extra_infos_dict.items()}
                                 )
 
-                        # [CoMT] reward v2.5: quality top-up of the global blocks (decode-and-verify from the old-log-prob pass)
+                        # [CoMT] quality top-up of the global blocks (decode-and-verify from the old-log-prob pass)
                         metrics.update(self._comt_quality_topup(batch))
 
                         # compute rewards. apply_kl_penalty if available
@@ -1348,7 +1348,7 @@ class RayPPOTrainer(CoMTTrainerMixin):
                         metrics.update(self._group_spread_metrics(batch))
                         metrics.update(self._comt_span_metrics(batch))
                         metrics.update(self._comt_reward_metrics(batch))   # [CoMT] per-term reward monitor
-                        self._comt_svc_guard(batch, metrics)               # [CoMT] v2.21: no optimizer update on incomplete grounding rewards
+                        self._comt_svc_guard(batch, metrics)               # [CoMT] no optimizer update on incomplete grounding rewards
 
                         # compute advantages, executed on the driver process
                         norm_adv_by_std_in_grpo = self.config.algorithm.get(
@@ -1364,8 +1364,8 @@ class RayPPOTrainer(CoMTTrainerMixin):
                             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
                             config=self.config.algorithm,
                         )
-                        metrics.update(self._comt_uniform_group_advantage(batch))   # [v2.17] uniform-accuracy groups: fixed scale, min spread
-                        metrics.update(self._comt_std_floor_advantage(batch))   # [v2.18] mixed groups with std < floor: divide by the floor
+                        metrics.update(self._comt_uniform_group_advantage(batch))   # uniform-accuracy groups: fixed scale, min spread
+                        metrics.update(self._comt_std_floor_advantage(batch))   # mixed groups with std < floor: divide by the floor
                         metrics.update(self._comt_token_advantage(batch))   # [tok-adv] per-span credit at the span start tokens
 
                     # update critic

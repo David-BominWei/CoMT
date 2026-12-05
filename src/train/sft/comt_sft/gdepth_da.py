@@ -1,4 +1,4 @@
-"""v64 da_hybrid: DepthAnything-native gdepth objective.
+"""DepthAnything-native gdepth objective (gdepth_head_mode "da_native").
 
 Primary  : per-LEVEL, cross-IMAGE InfoNCE between the 4 <|gdepth_pad|> hiddens (projected) and the
            4 mean-pooled DepthAnything intermediate-level features. Same-level negatives only, drawn
@@ -8,7 +8,7 @@ Auxiliary: CoVT-style dense reconstruction — each token scores the frozen DA p
            -> per-level depth map -> mean -> L1 vs the frozen DA depth output. Aux only; weight lambda.
 
 Kept deliberately separate from DinoAligner (whose negatives are within-image siblings, the WRONG
-pairing here). The v62 InfoNCE path is untouched.
+pairing here).
 """
 from __future__ import annotations
 import torch

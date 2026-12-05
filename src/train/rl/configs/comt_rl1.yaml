@@ -1,4 +1,4 @@
-# Stage 3: CoMT RL-1, 100 steps from the SFT checkpoint-400 (experiment COMTV96_opd_tokadv_from_ck400).
+# Stage 3: CoMT RL-1, 100 steps from the SFT checkpoint-400 (run name comt_rl1).
 # Run: PHASE=rl1 scripts/train_comt_stage2_rl.sh
 defaults:
   - comt_base

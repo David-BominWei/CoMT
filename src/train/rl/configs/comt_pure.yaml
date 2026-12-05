@@ -1,4 +1,4 @@
-# Ablation, stage 2: the "pure" RL (experiment NOTOK96_opd_from_ck400): the CoMT RL recipe with every token component
+# Ablation, stage 2: the "pure" RL (run name pure_rl): the CoMT RL recipe with every token component
 # removed, run as one 150-step run from the pure SFT checkpoint-400 (RL-1's 100 steps and RL-2's 50 collapsed, same OPD
 # schedule: coefficient 0.1 for 100 steps, linear decay to 0.005 over 50). No span guard, no forced-token masking, no
 # grounding service or grounding reward, no heads, no token-level advantage. What stays: GSPO + dynamic sampling, the

@@ -137,12 +137,10 @@ class LoraEmaCallback(TrainerCallback):
 
     def on_step_begin(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **kwargs):
         """
-        SELF-HEAL for the on_save/on_save_end split: HuggingFace's CallbackHandler does NOT dispatch
-        `on_save_end` (verified: transformers has no such hook), so if `apply_on_save` swapped EMA weights
-        into the live model during on_save, they were NEVER restored -> training silently continued on the
-        (undertrained) EMA weights until the next save clobbered them again. That corrupted v73_ema:
-        loss spiked to ~11 one step after every save_steps checkpoint. Restore here, at the top of the next
-        step, before any forward/backward runs. No-op when nothing is pending (the common case).
+        Restore the live weights after a save that swapped in the EMA weights (`apply_on_save`). HuggingFace's
+        CallbackHandler does not dispatch `on_save_end`, so the restore runs here, at the top of the next step,
+        before any forward or backward pass; otherwise training would continue on the EMA weights. No-op when
+        nothing is pending (the common case).
         """
         if not self.enabled or not self._applied_save:
             return

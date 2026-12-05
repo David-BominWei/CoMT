@@ -389,7 +389,7 @@ def apply_monkey_patch(
             # packed-sequence forward below does not take; keep only what it needs.
             # transformers >= 5.20 no longer stores the kernels on the module (used to be set in __init__ from fla /
             # causal_conv1d); resolve them once per module so the packed-sequence forward above keeps working.
-            # 2026-11-06, CoMT Qwen3.5-9B port.
+            # CoMT Qwen3.5-9B port.
             if not hasattr(self, "chunk_gated_delta_rule"):
                 from fla.ops.gated_delta_rule import chunk_gated_delta_rule, fused_recurrent_gated_delta_rule
 

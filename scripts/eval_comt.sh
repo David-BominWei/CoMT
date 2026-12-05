@@ -23,7 +23,7 @@ DATA=(MMMU_DEV_VAL MathVista_MINI CharXiv_reasoning_val CharXiv_descriptive_val 
       CV-Bench-3D BLINK RealWorldQA VStarBench HRBench4K HRBench8K MME-RealWorld-Lite MMT-Bench_VAL HallusionBench)
 
 # server: native resolution, span guard, no reasoning parser (the client strips the <think> block)
-export EXTRA_SERVE_ARGS="--logits-processors comt_rl.guard_v94:CoMTSpanGuardV94 --max-model-len 40960 --max-num-seqs 24 --max-num-batched-tokens 8192"
+export EXTRA_SERVE_ARGS="--logits-processors comt_rl.span_guard:CoMTSpanGuard --max-model-len 40960 --max-num-seqs 24 --max-num-batched-tokens 8192"
 export COMT_SAM_EMPTY_MODE=choice COMT_MAX_SPANS=32 COMT_N_GDINO_PADS=16 REASONING_PARSER="" NUMPY_MADVISE_HUGEPAGE=0
 mkdir -p "$COMT_EVAL_DIR/logs"
 

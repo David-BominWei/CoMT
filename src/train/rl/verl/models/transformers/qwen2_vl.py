@@ -273,7 +273,7 @@ def qwen2_vl_attn_forward(
     position_embeddings: Optional[tuple[torch.Tensor, torch.Tensor]] = None,  # will become mandatory in v4.46
     **kwargs,
 ) -> tuple[torch.Tensor, None, None]:
-    # 2026-11-21 (Qwen2.5-VL port): transformers >= 5 removed apply_multimodal_rotary_pos_emb; its rotary embedding already
+    # Qwen2.5-VL port: transformers >= 5 removed apply_multimodal_rotary_pos_emb; its rotary embedding already
     # recomposes the mrope sections (Qwen2VLRotaryEmbedding.recomposition_frequencies) and the attention applies plain
     # apply_rotary_pos_emb, so do the same here. Older transformers keep the original path.
     try:

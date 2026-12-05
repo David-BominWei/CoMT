@@ -5,7 +5,7 @@ src/train/rl/
 ├── verl/          verl from zlab-princeton/vero 025ca3c, with the changes listed below
 ├── vero_reward/   Vero's rule-based task rewards (one change, below)
 ├── comt_rl/       our RL code: span guard, grounding reward and service, head losses, and the CoMT trainer methods
-├── configs/       hydra configs: vero_teacher, comt_rl1, comt_rl2 (+ vero_base, common, comt_base)
+├── configs/       hydra configs: vero_teacher, comt_rl1, comt_rl2, comt_pure (+ vero_base, common, comt_base)
 └── prompts/       Vero system prompt, judge prompt, no-think chat template
 ```
 
@@ -59,9 +59,18 @@ code and the `vero_teacher` config.
 - The moved methods are AST-identical to the originals, and the rest of each class is unchanged (checked by an AST
   comparison at the time of the move). Removed afterwards: a parameter-gradient debug probe in `dp_actor.py`
   (`COMT_PGRAD_PROBE`, off in every run) with its helper `_comt_total_grad_norm`, and the first span guard
-  (`comt_rl/guard.py`, not imported; rollouts use `comt_rl.guard_v94`).
+  (`comt_rl/guard.py`, not imported).
+- Renamed afterwards (names only; the originals carried internal version labels): `comt_rl/guard_v94.py`
+  (`CoMTSpanGuardV94`) -> `comt_rl/span_guard.py` (`CoMTSpanGuard`); `comt_rl/grounding_v2.py` (`reward_v2`) ->
+  `comt_rl/grounding_quality.py` (`quality_reward`), and `extract_v2` -> `extract_quality` in the grounding service; the
+  reward option `v24` -> `count_aware` (config key, request field of the grounding service, the `*_v24` helpers and
+  `PROMPT_V24`, which now end in `count_aware` / `COUNT_AWARE`); the default experiment names (`COMTV96_opd_tokadv_from_ck400` ->
+  `comt_rl1`, `COMTV96_opd_decay_from_s100` -> `comt_rl2`, `VERO_I_gspoDS_kl_600` -> `vero_teacher`,
+  `NOTOK96_opd_from_ck400` -> `pure_rl`). Dated and versioned tags were dropped from comments.
 - Only these lines changed in the moved code and in `comt_rl/`: imports through the installed packages instead of
   `sys.path` inserts, and paths from environment variables instead of host paths
   (`COMT_TEACHERS_DIR`, `COMT_HEADS_DIR`, `OPENAI_API_KEY` / `COMT_ENV_FILE`). `load_heads` now comes from `comt_model.heads`.
-- The configs resolve to the same 510 (teacher) / 537 (RL-1, RL-2) settings as the original launch scripts.
+- The configs resolve to the same 510 (teacher) / 537 (RL-1, RL-2) settings as the original launch scripts (renamed
+  afterwards: the key `reward_kwargs.comt_grounding.v24` -> `count_aware`, the guard class in `logits_processors`, and
+  the default experiment names, which name the output directories).
   The only differences are 5 paths: the prompt files and the checkpoint directory (`checkpoints/<exp>` instead of `checkpoints/verl/<exp>`).

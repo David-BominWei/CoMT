@@ -1,5 +1,5 @@
 #!/bin/bash
-# Stage 1: CoMT SFT warm-up from Qwen3-VL-4B-Instruct (experiment comt_v96full_tokinit_seed7).
+# Stage 1: CoMT SFT warm-up from Qwen3-VL-4B-Instruct (run name comt_warmup).
 # Full-parameter SFT with the vision tower frozen, 1 epoch = 400 steps at effective batch 32, a checkpoint every 50
 # steps. Checkpoint 400 is the start of RL-1 (scripts/export_checkpoint.sh --sft-checkpoint).
 #
@@ -26,7 +26,7 @@ if [ -z "${MODEL_PATH:-}" ]; then
   MODEL_PATH=$COMT_TEACHERS_DIR/Qwen3-VL-4B-Instruct
   [ -f "$MODEL_PATH/config.json" ] || { echo "no base model at $MODEL_PATH: set MODEL_PATH or run BASE=1 bash scripts/download_weights.sh" >&2; exit 1; }
 fi
-RUN_NAME=${RUN_NAME:-comt_v96full_tokinit_seed7}
+RUN_NAME=${RUN_NAME:-comt_warmup}
 TOKENIZED_PATH=${TOKENIZED_PATH:-$COMT_OUTPUT_DIR/tokenized/comt_v95_depthall_instruct}
 NP=$(echo "${GPUS//,/ }" | wc -w)
 EFF=32
@@ -41,8 +41,8 @@ DATASET_DIR=$COMT_OUTPUT_DIR/dataset_info
 mkdir -p "$DATASET_DIR" "$COMT_OUTPUT_DIR/logs" "$COMT_OUTPUT_DIR/checkpoints"
 printf '{\n  "%s": {"file_name": "%s"}\n}\n' "$SFT_DATASET" "$COMT_SFT_DATA/$SFT_DATASET.json" > "$DATASET_DIR/dataset_info.json"
 
-# CoMT switches read from the environment (as in the v96 run)
-export COMT_V80_DISTINCT_PADS=1          # gdino field pads = the 16 distinct <|gdino_pad_k|> tokens
+# CoMT switches read from the environment
+export COMT_GDINO_DISTINCT_PADS=1        # gdino field pads = the 16 distinct <|gdino_pad_k|> tokens
 if [ "${COMT_PURE:-0}" != 1 ]; then      # the pure ablation keeps the vocabulary but trains no token, head or bottleneck
   export COMT_ANCHOR_LR=2e-5             # the grounding heads train at 2e-5 while the LM runs at 5e-6
   export COMT_FORCE_NEWTOKEN_INIT=1      # re-init the 27 added-token rows to base scale with distinct directions
@@ -66,7 +66,7 @@ fi
 cd "$SFT"
 CUDA_VISIBLE_DEVICES=$GPUS FORCE_TORCHRUN=1 NNODES=1 NODE_RANK=0 NPROC_PER_NODE=$NP \
 MASTER_ADDR=127.0.0.1 MASTER_PORT=${MASTER_PORT:-29196} \
-python3 -m llamafactory.cli train configs/comt_v96.yaml \
+python3 -m llamafactory.cli train configs/comt_sft.yaml \
   model_name_or_path="$MODEL_PATH" dataset="$SFT_DATASET" \
   dataset_dir="$DATASET_DIR" media_dir="$D" \
   tokenized_path="$TOKENIZED_PATH" \

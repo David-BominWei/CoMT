@@ -1,6 +1,6 @@
 """The span guard's rules without vLLM: token tables, the loop test, and the per-position constraints of a response.
 
-guard_v94.CoMTSpanGuardV94 changes the sampling distribution during RL rollouts: some tokens are forced, a SAM span
+span_guard.CoMTSpanGuard changes the sampling distribution during RL rollouts: some tokens are forced, a SAM span
 closes only on <|sam_end|> or <|sam_empty|>, and outside a span some tokens are banned (pads, closers, vision tokens,
 new spans past the span cap, <point> past its budget, EOS right after a span closes). The actor scores the sampled
 tokens with the same model, so without these rules its log probabilities belong to the unconstrained distribution and
@@ -54,7 +54,7 @@ def channel_table(tok):
 
 
 class GuardRules:
-    """The rollout-mode guard as a function of the sampled response (same settings as CoMTSpanGuardV94)."""
+    """The rollout-mode guard as a function of the sampled response (same settings as CoMTSpanGuard)."""
 
     def __init__(self, tok):
         self.ch = channel_table(tok)

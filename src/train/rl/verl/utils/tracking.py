@@ -71,7 +71,7 @@ class Tracking:
             # if config and config["trainer"].get("wandb_proxy", None):
             #     settings = wandb.Settings(https_proxy=config["trainer"]["wandb_proxy"])
 
-            # 2026-10-23: honour WANDB_MODE from the launcher (online needs WANDB_API_KEY); default stays offline so a
+            # honour WANDB_MODE from the launcher (online needs WANDB_API_KEY); default stays offline so a
             # missing network or key never breaks a run.
             _mode = os.environ.get("WANDB_MODE", "offline")
             if _mode == "online" and not os.environ.get("WANDB_API_KEY"):

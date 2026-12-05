@@ -17,7 +17,7 @@ class CoMTActorMixin:
         return self._comt_norm
 
     def _comt_aux_init(self):
-        """[CoMT] run B: grounding-head losses on the sampled spans (comt_rl.actor_aux), enabled by COMT_AUX=1."""
+        """[CoMT] grounding-head losses on the sampled spans (comt_rl.actor_aux), enabled by COMT_AUX=1."""
         if getattr(self, "_comt_aux_ready", False):
             return self.comt_aux
         self._comt_aux_ready, self.comt_aux = True, None
