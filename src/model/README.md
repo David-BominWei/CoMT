@@ -19,6 +19,29 @@ What stays out of here: the Qwen3-VL patches (rope index under the attention bot
 SFT runs transformers 4.57 and RL runs 5.20, and the patch code differs between them. Each trainer keeps its own
 patch and calls into this package.
 
+## Names in the paper and in the code
+
+| paper | code |
+|---|---|
+| gdino tokens (scene semantics) | channel `gdino`: `<\|gdino_start\|>`, `<\|gdino_pad_1\|>` ... `<\|gdino_pad_16\|>`, `<\|gdino_end\|>` |
+| gdepth tokens (scene depth) | channel `gdepth`: `<\|gdepth_start\|>`, 4 x `<\|gdepth_pad\|>`, `<\|gdepth_end\|>` |
+| the two scene-level groups together | "global gist" (`enable_gist_head`, `global_gist_dir`) |
+| instance tokens | channel `sam`: `<\|sam_start\|>`, 4 x `<\|sam_pad\|>`, `<\|sam_end\|>`; "anchor" tokens in the SFT code (`enable_anchor_tokens`, `anchor_supervisor.py`, `sam_branch.py`) |
+| an instance group that reports an absent object | the group closes with `<\|sam_empty\|>` in place of `<\|sam_end\|>` |
+| point | `<point>`, `<point_end>`; the `pointer_*` options and `heads/pointer.py` |
+| visual token group | "span"; the tokens between its start and end tokens are "pads" |
+| frozen vision experts | "teachers": `teachers.py`, `src/experts`, `COMT_TEACHERS_DIR` |
+| lightweight heads | `CoMTHeads` in `heads/` (file `anchor_supervisor.bin`); in SFT, `SamBranch` and `AnchorSupervisor` of `comt_sft` |
+| attention bottleneck | `enable_bottleneck_mask`, `bottleneck_prob`, `COMT_BOTTLENECK_SCHEDULE`, `COMT_BN_*` |
+| filling in the pads of a group during generation | "span guard": `comt_rl/span_guard.py` (`CoMTSpanGuard`, a vLLM logits processor) |
+| Stage 1, supervised warm-up | `src/train/sft` (`comt_sft`), `scripts/train_comt_stage1_warmup.sh` |
+| Stage 2, reinforcement learning | `src/train/rl` (`comt_rl`): RL-1 then RL-2, run by `scripts/train_comt_stage2_rl.sh`. The scripts and configs number these as stages 3 and 4, because the teacher run is their stage 2 |
+| answer reward R_answer | the Vero task reward, `verl/workers/reward_manager/vero_vllm_judge.py` |
+| visual reward R_visual (R_gdino, R_gdepth, R_instance, R_penalty) | `R_ground` = `R_gdino` + c (`R_depth` + `R_local`) - `R_pen` in `comt_rl/grounding_quality.py`: `quality_reward` pays the emission parts and the penalty, `CoMTTrainerMixin._comt_quality_topup` adds the quality bonuses. Grounding service `comt_rl/ground_server.py`; config `reward_kwargs.comt_grounding` |
+| token-level advantage | `comt.tok_adv_*`, `CoMTTrainerMixin._comt_token_advantage` |
+| on-policy distillation | `comt.opd`, `CoMTTrainerMixin._comt_opd_mask`; the teacher is `COMT_OPD_TEACHER` |
+| the text-only teacher (Vero) | `scripts/train_teacher.sh`, config `vero_teacher` |
+
 ## Provenance
 
 - `heads/recon_heads.py` and `heads/field_decoder.py`: the head modules of the SFT trainer, unchanged (the SFT code imports
