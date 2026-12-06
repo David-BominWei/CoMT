@@ -1,0 +1,18 @@
+# Stage 3: CoMT RL-1, 100 steps from the SFT checkpoint-400 (run name comt_rl1).
+# Run: PHASE=rl1 scripts/train_comt_stage2_rl.sh
+defaults:
+  - comt_base
+  - _self_
+
+hydra:
+  searchpath:
+    - pkg://verl.trainer.config
+
+comt:
+  opd:
+    hold_steps: 100     # OPD coefficient constant at 0.1 for the whole of RL-1
+    decay_steps: 50
+    floor_coef: 0.005
+
+trainer:
+  total_training_steps: 100

@@ -1,0 +1,59 @@
+# Ablation, stage 2: the "pure" RL (run name pure_rl): the CoMT RL recipe with every token component
+# removed, run as one 150-step run from the pure SFT checkpoint-400 (RL-1's 100 steps and RL-2's 50 collapsed, same OPD
+# schedule: coefficient 0.1 for 100 steps, linear decay to 0.005 over 50). No span guard, no forced-token masking, no
+# grounding service or grounding reward, no heads, no token-level advantage. What stays: GSPO + dynamic sampling, the
+# multi-image prompt mix, data seed 941, OPD to the text-only RL teacher on stem / chart prompts (noblock=first: a response without a
+# global block has the term over the whole response), KL low_var_kl, offloaded reference.
+# Run: scripts/train_pure_stage2_rl.sh
+defaults:
+  - common
+  - _self_
+
+hydra:
+  searchpath:
+    - pkg://verl.trainer.config
+
+data:
+  seed: 941
+  gen_batch_size: 128
+
+algorithm:
+  filter_groups:
+    enable: true
+    metric: accuracy
+    max_num_gen_batches: 10
+
+actor_rollout_ref:
+  nccl_timeout: 3600
+  actor:
+    use_kl_loss: true
+    kl_loss_coef: 0.1           # OPD coefficient: the KL term is taken against the text-only RL teacher
+    kl_loss_type: low_var_kl
+  ref:
+    model:
+      path: "${oc.env:COMT_OPD_TEACHER}"   # the text-only RL teacher (step 250)
+    fsdp_config:
+      param_offload: true
+  rollout:
+    gpu_memory_utilization: 0.55          # 4 GPUs; 0.7 on 8 GPUs
+
+comt:
+  opd:
+    enable: true
+    domains: [stem, chart_ocr]
+    start_after_global: true
+    noblock: first
+    exclude_span_sentences: true
+    think_only: false
+    hold_steps: 100
+    decay_steps: 50
+    floor_coef: 0.005
+
+trainer:
+  project_name: comt_rl
+  total_training_steps: 150
+  save_freq: 10
+  max_actor_ckpt_to_keep: 2
+  resume_mode: auto
+  val_before_train: false
+  rollout_data_dir: "${trainer.default_local_dir}/rollouts"

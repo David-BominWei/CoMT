@@ -1,0 +1,59 @@
+diff --git a/sam3/model/decoder.py b/sam3/model/decoder.py
+index 578a2bf..22dae19 100644
+--- a/sam3/model/decoder.py
++++ b/sam3/model/decoder.py
+@@ -74,6 +74,8 @@ class TransformerDecoderLayer(nn.Module):
+ 
+     def forward_ffn(self, tgt):
+         with torch.amp.autocast(device_type="cuda", enabled=False):
++            if tgt.dtype != self.linear1.weight.dtype:  # CoMT (2026-11-06): bf16 teacher under autocast-off FFN
++                tgt = tgt.to(self.linear1.weight.dtype)
+             tgt2 = self.linear2(self.dropout3(self.activation(self.linear1(tgt))))
+         tgt = tgt + self.dropout4(tgt2)
+         tgt = self.norm3(tgt)
+diff --git a/sam3/model_builder.py b/sam3/model_builder.py
+index 602906b..6900492 100644
+--- a/sam3/model_builder.py
++++ b/sam3/model_builder.py
+@@ -5,7 +5,7 @@
+ import os
+ from typing import Optional
+ 
+-import pkg_resources
++import importlib.resources as _ilr  # pkg_resources was removed in setuptools>=82
+ import torch
+ import torch.nn as nn
+ from huggingface_hub import hf_hub_download
+@@ -596,9 +596,7 @@ def build_sam3_image_model(
+         A SAM3 image model
+     """
+     if bpe_path is None:
+-        bpe_path = pkg_resources.resource_filename(
+-            "sam3", "assets/bpe_simple_vocab_16e6.txt.gz"
+-        )
++        bpe_path = str(_ilr.files("sam3").joinpath("assets/bpe_simple_vocab_16e6.txt.gz"))
+ 
+     # Create visual components
+     compile_mode = "default" if compile else None
+@@ -695,9 +693,7 @@ def build_sam3_video_model(
+         Sam3VideoInferenceWithInstanceInteractivity: The instantiated dense tracking model
+     """
+     if bpe_path is None:
+-        bpe_path = pkg_resources.resource_filename(
+-            "sam3", "assets/bpe_simple_vocab_16e6.txt.gz"
+-        )
++        bpe_path = str(_ilr.files("sam3").joinpath("assets/bpe_simple_vocab_16e6.txt.gz"))
+ 
+     # Build Tracker module
+     tracker = build_tracker(apply_temporal_disambiguation=apply_temporal_disambiguation)
+@@ -1105,9 +1101,7 @@ def build_sam3_multiplex_video_predictor(
+         Sam3MultiplexVideoPredictor: The fully-initialized predictor
+     """
+     if bpe_path is None:
+-        bpe_path = pkg_resources.resource_filename(
+-            "sam3", "assets/bpe_simple_vocab_16e6.txt.gz"
+-        )
++        bpe_path = str(_ilr.files("sam3").joinpath("assets/bpe_simple_vocab_16e6.txt.gz"))
+ 
+     from sam3.model.sam3_multiplex_base import Sam3MultiplexPredictorWrapper
+     from sam3.model.sam3_multiplex_detector import Sam3MultiplexDetector

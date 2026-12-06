@@ -1,0 +1,342 @@
+# Copyright 2025 HuggingFace Inc. and the LlamaFactory team.
+#
+# This code is inspired by the HuggingFace's transformers library.
+# https://github.com/huggingface/transformers/blob/v4.40.0/examples/pytorch/summarization/run_summarization.py
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from typing import TYPE_CHECKING, Optional
+
+from llamafactory.data import CoMTDataCollatorWith4DAttentionMask, get_dataset, get_template_and_fix_tokenizer
+from llamafactory.extras.constants import IGNORE_INDEX
+from llamafactory.extras.logging import get_logger
+from llamafactory.extras.packages import is_transformers_version_greater_than
+from llamafactory.model import load_model, load_tokenizer
+from llamafactory.train.trainer_utils import create_modelcard_and_push
+from .metric import ComputeAccuracy, ComputeSimilarity, eval_logit_processor
+from .trainer import CoMTTrainer
+from llamafactory.train.lora_ema import LoraEmaCallback
+from llamafactory.train.full_ema import FullEmaCallback
+
+from .anchor_backbones import load_anchor_backbones, normalize_anchor_model_ids, set_sam_image_resolution
+from .anchor_supervisor import AnchorSupervisor
+from .sam_branch import SAM_EMPTY_TOKEN, SAM_END_TOKEN, SAM_PAD_TOKEN, SAM_START_TOKEN, SamBranch, set_mask_resolution
+
+if TYPE_CHECKING:
+    from transformers import Seq2SeqTrainingArguments, TrainerCallback
+
+    from llamafactory.hparams import DataArguments, FinetuningArguments, GeneratingArguments, ModelArguments
+
+
+logger = get_logger(__name__)
+
+
+def _get_token_id_if_present(tokenizer_like, token: str) -> int | None:
+    get_vocab = getattr(tokenizer_like, "get_vocab", None)
+    if callable(get_vocab):
+        vocab = get_vocab()
+        if token in vocab:
+            return int(vocab[token])
+        return None
+
+    convert_tokens_to_ids = getattr(tokenizer_like, "convert_tokens_to_ids", None)
+    if not callable(convert_tokens_to_ids):
+        return None
+
+    token_id = convert_tokens_to_ids(token)
+    if token_id is None:
+        return None
+
+    unk_token_id = getattr(tokenizer_like, "unk_token_id", None)
+    if unk_token_id is not None and token_id == unk_token_id:
+        convert_ids_to_tokens = getattr(tokenizer_like, "convert_ids_to_tokens", None)
+        if callable(convert_ids_to_tokens) and convert_ids_to_tokens(token_id) != token:
+            return None
+
+    return int(token_id)
+
+
+def _require_token_id(tokenizer_like, token: str) -> int:
+    token_id = _get_token_id_if_present(tokenizer_like, token)
+    if token_id is None:
+        raise ValueError(f"Required CoMT special token `{token}` is missing from tokenizer.")
+    return token_id
+
+
+def _infer_model_hidden_size(model) -> int:
+    input_embeddings = model.get_input_embeddings()
+    if input_embeddings is not None and hasattr(input_embeddings, "weight"):
+        return int(input_embeddings.weight.shape[-1])
+
+    config = getattr(model, "config", None)
+    hidden_size = getattr(config, "hidden_size", None)
+    if hidden_size is not None:
+        return int(hidden_size)
+
+    text_config = getattr(config, "text_config", None)
+    hidden_size = getattr(text_config, "hidden_size", None)
+    if hidden_size is not None:
+        return int(hidden_size)
+
+    raise ValueError("Unable to infer model hidden size for CoMT anchor branches.")
+
+
+def _build_anchor_supervisor(model, tokenizer, finetuning_args) -> AnchorSupervisor | None:
+    anchor_model_ids = set(normalize_anchor_model_ids(getattr(finetuning_args, "anchor_model_id", None)))
+    if len(anchor_model_ids) == 0:
+        return None
+
+    hidden_size = _infer_model_hidden_size(model)
+    # Dynamic-resolution: set SAM mask-supervision + teacher-image resolution once per process (DDP-safe).
+    sam_mask_res = int(getattr(finetuning_args, "sam_mask_resolution", 256))
+    set_mask_resolution(sam_mask_res)
+    set_sam_image_resolution(sam_mask_res)
+    backbones = load_anchor_backbones(
+        finetuning_args.anchor_model_id,
+        device="cpu",
+        sam3_teacher_bf16=bool(getattr(finetuning_args, "sam3_teacher_bf16", False)),
+    )
+
+    sam_branch = None
+    if "sam3" in anchor_model_ids:
+        sam_branch = SamBranch(
+            hidden_size=hidden_size,
+            backbones=backbones,
+            sam_token_id=_require_token_id(tokenizer, SAM_PAD_TOKEN),
+            sam_start_token_id=_get_token_id_if_present(tokenizer, SAM_START_TOKEN),
+            sam_end_token_id=_get_token_id_if_present(tokenizer, SAM_END_TOKEN),
+            sam_empty_token_id=_get_token_id_if_present(tokenizer, SAM_EMPTY_TOKEN),
+            sam_empty_loss_weight=float(getattr(finetuning_args, "sam_empty_loss_weight", 0.0)),
+            use_response_only=bool(getattr(finetuning_args, "sam_anchor_use_response_only", True)),
+            bce_weight=float(getattr(finetuning_args, "sam_bce_loss_weight", 1.0)),
+            dice_weight=float(getattr(finetuning_args, "sam_dice_loss_weight", 1.0)),
+            enable_object_depth=bool(getattr(finetuning_args, "enable_object_depth", False)),
+            object_depth_margin=float(getattr(finetuning_args, "object_depth_margin", 0.1)),
+            object_depth_masks_dir=getattr(finetuning_args, "object_depth_masks_dir", None),
+            enable_dino_head=bool(getattr(finetuning_args, "enable_dino_head", False)),
+            dino_masks_dir=getattr(finetuning_args, "dino_masks_dir", None),
+            dino_feature_dim=int(getattr(finetuning_args, "dino_feature_dim", 1024)),
+            dino_tau=float(getattr(finetuning_args, "dino_tau", 0.07)),
+            dino_queue_size=int(getattr(finetuning_args, "dino_queue_size", 4096)),
+            dino_center_ema=bool(getattr(finetuning_args, "dino_center_ema", True)),
+            dino_center_momentum=float(getattr(finetuning_args, "dino_center_momentum", 0.99)),
+            dino_start_token_id=_get_token_id_if_present(tokenizer, "<|dino_start|>"),
+            dino_end_token_id=_get_token_id_if_present(tokenizer, "<|dino_end|>"),
+            dino_pad_token_id=_get_token_id_if_present(tokenizer, "<|dino_pad|>"),
+            enable_gist_head=bool(getattr(finetuning_args, "enable_gist_head", False)),
+            gdino_token_ids=(
+                _get_token_id_if_present(tokenizer, "<|gdino_start|>"),
+                # a tuple of every gdino pad id when the tokenizer has <|gdino_pad_1..N|> (distinct
+                # per-position pads); the single <|gdino_pad|> id otherwise. sam_branch matches pads with _eq_pad().
+                (lambda _ids: _ids[0] if len(_ids) == 1 else (tuple(_ids) if _ids else None))(
+                    [i for i in [_get_token_id_if_present(tokenizer, "<|gdino_pad|>")]
+                     + [_get_token_id_if_present(tokenizer, f"<|gdino_pad_{k}|>") for k in range(1, 65)] if i is not None]),
+                _get_token_id_if_present(tokenizer, "<|gdino_end|>"),
+            ),
+            gdepth_token_ids=(
+                _get_token_id_if_present(tokenizer, "<|gdepth_start|>"),
+                _get_token_id_if_present(tokenizer, "<|gdepth_pad|>"),
+                _get_token_id_if_present(tokenizer, "<|gdepth_end|>"),
+            ),
+            global_gist_dir=getattr(finetuning_args, "global_gist_dir", None),
+            cache_key_root=getattr(finetuning_args, "cache_key_root", "") or None,
+            field_recon=bool(getattr(finetuning_args, "field_recon", False)),
+            field_loss_mode=str(getattr(finetuning_args, "field_loss_mode", "gc_rc")),
+            dino_field_recon=bool(getattr(finetuning_args, "dino_field_recon", False)),
+            dino_field_dir=getattr(finetuning_args, "dino_field_dir", None) or None,
+            gdepth_field_dir=getattr(finetuning_args, "gdepth_field_dir", None) or None,
+            gdepth_level_loss_weight=getattr(finetuning_args, "gdepth_level_loss_weight", 1.0),
+            gdepth_tokens_per_level=getattr(finetuning_args, "gdepth_tokens_per_level", 1),
+            field_decoder_d_model=int(getattr(finetuning_args, "field_decoder_d_model", 256)),
+            field_decoder_layers=int(getattr(finetuning_args, "field_decoder_layers", 2)),
+            dino_field_loss_weight=float(getattr(finetuning_args, "dino_field_loss_weight", 1.0)),
+            gdino_field_loss_weight=float(getattr(finetuning_args, "gdino_field_loss_weight", 1.0)),
+            gdepth_head_mode=str(getattr(finetuning_args, "gdepth_head_mode", "infonce")),
+            gdepth_recon_mlp_hidden=int(getattr(finetuning_args, "gdepth_recon_mlp_hidden", 512)),
+            gdepth_recon_use_conv=bool(getattr(finetuning_args, "gdepth_recon_use_conv", True)),
+            gdepth_rec_weight=float(getattr(finetuning_args, "gdepth_rec_weight", 1.0)),
+            gdepth_grad_weight=float(getattr(finetuning_args, "gdepth_grad_weight", 0.5)),
+            gdepth_rank_weight=float(getattr(finetuning_args, "gdepth_rank_weight", 0.1)),
+            gdepth_huber_delta=float(getattr(finetuning_args, "gdepth_huber_delta", 0.1)),
+            gdepth_rank_pairs=int(getattr(finetuning_args, "gdepth_rank_pairs", 1024)),
+            gdepth_rank_tau=float(getattr(finetuning_args, "gdepth_rank_tau", 0.03)),
+            gdepth_rank_margin=float(getattr(finetuning_args, "gdepth_rank_margin", 0.0)),
+            gdepth_da_tau=float(getattr(finetuning_args, "gdepth_da_tau", 0.07)),
+            gdepth_da_queue=int(getattr(finetuning_args, "gdepth_da_queue", 4096)),
+            gdepth_da_exclude_same_image=bool(getattr(finetuning_args, "gdepth_da_exclude_same_image", True)),
+        )
+
+    pointer_head = None
+    pointer_projector = None
+    _use_projection = bool(getattr(finetuning_args, "pointer_projection", False))
+    if bool(getattr(finetuning_args, "enable_pointer_head", False)):
+        if _use_projection:
+            # feature-regression pointer. Build ONLY the projector (skip the classification
+            # head so its params aren't unused under DDP find_unused_parameters).
+            from .anchor_supervisor import PointerProjector
+
+            pointer_projector = PointerProjector(
+                hidden_size, int(getattr(finetuning_args, "pointer_projector_hidden", 0))
+            )
+        else:
+            from .anchor_supervisor import PointerHead
+
+            pointer_head = PointerHead(
+                hidden_size, int(getattr(finetuning_args, "pointer_head_dim", 256))
+            )
+
+    return AnchorSupervisor(
+        sam_branch=sam_branch,
+        pointer_head=pointer_head,
+        pointer_projector=pointer_projector,
+    )
+
+
+def run_comt(
+    model_args: "ModelArguments",
+    data_args: "DataArguments",
+    training_args: "Seq2SeqTrainingArguments",
+    finetuning_args: "FinetuningArguments",
+    generating_arguments: "GeneratingArguments",
+    callbacks: Optional[list["TrainerCallback"]] = None,
+):
+    # enable_anchor_tokens=False is allowed for pure-SFT ablations (anchor_supervisor stays None)
+
+    tokenizer_module = load_tokenizer(model_args)
+    tokenizer = tokenizer_module["tokenizer"]
+    template = get_template_and_fix_tokenizer(tokenizer, data_args)
+    dataset_modules = get_dataset(template, model_args, data_args, training_args, stage="comt", finetuning_args=finetuning_args, **tokenizer_module)
+    model = load_model(tokenizer, model_args, finetuning_args, training_args.do_train)
+
+    # build anchor supervisor
+    anchor_supervisor = None
+    if finetuning_args.anchor_model_id is not None:
+        anchor_supervisor = _build_anchor_supervisor(model, tokenizer, finetuning_args)
+    if finetuning_args.enable_anchor_tokens and anchor_supervisor is None:
+        raise ValueError("`anchor_model_id` is required when `enable_anchor_tokens` is enabled.")
+
+    if getattr(model, "is_quantized", False) and not training_args.do_train:
+        setattr(model, "_hf_peft_config_loaded", True)  # hack here: make model compatible with prediction
+
+    data_collator = CoMTDataCollatorWith4DAttentionMask(
+        template=template,
+        model=model if not training_args.predict_with_generate else None,
+        pad_to_multiple_of=8 if training_args.do_train else None,  # for shift short attention
+        label_pad_token_id=IGNORE_INDEX if data_args.ignore_pad_token_for_loss else tokenizer.pad_token_id,
+        block_diag_attn=model_args.block_diag_attn,
+        attn_implementation=getattr(model.config, "_attn_implementation", None),
+        compute_dtype=model_args.compute_dtype,
+        **tokenizer_module,
+    )
+
+    available_train_datasets = []
+    if isinstance(dataset_modules, list):
+        for module in dataset_modules:
+            if module is None:
+                continue
+            train_ds = module.get("train_dataset")
+            if train_ds is not None:
+                available_train_datasets.append(train_ds)
+    else:
+        train_ds = dataset_modules.get("train_dataset")
+        if train_ds is not None:
+            available_train_datasets.append(train_ds)
+
+    primary_train_dataset = available_train_datasets[0] if available_train_datasets else None
+    if primary_train_dataset is None:
+        raise ValueError("No CoMT training dataset is available. Please check dataset and stage settings.")
+    if len(available_train_datasets) > 1:
+        logger.warning_rank0(
+            "Detected multiple CoMT stage datasets, but stage-specific datasets are deprecated. "
+            "Using a single shared training dataset for all stages."
+        )
+
+    # Metric utils
+    metric_module = {}
+    if model_args.use_kt:
+        if training_args.predict_with_generate:
+            raise NotImplementedError("`predict_with_generate` is not supported in KTransformers SFT yet.")
+        elif finetuning_args.compute_accuracy:
+            raise NotImplementedError("`compute_accuracy` is not supported in KTransformers SFT yet.")
+
+    if training_args.predict_with_generate:
+        metric_module["compute_metrics"] = ComputeSimilarity(tokenizer=tokenizer)
+    elif finetuning_args.compute_accuracy:
+        metric_module["compute_metrics"] = ComputeAccuracy()
+        metric_module["preprocess_logits_for_metrics"] = eval_logit_processor
+
+    # Keyword arguments for `model.generate`
+    gen_kwargs = generating_arguments.to_dict(obey_generation_config=True)
+
+    # Compatible with Transformers v4 and Transformers v5
+    if is_transformers_version_greater_than("4.58.0"):
+        extra_ids = getattr(tokenizer, "additional_special_tokens_ids", None)
+        if not isinstance(extra_ids, list):
+            extra_special_tokens = getattr(tokenizer, "_extra_special_tokens", [])
+            string_tokens = [str(t) for t in extra_special_tokens]
+            extra_ids = tokenizer.convert_tokens_to_ids(string_tokens)
+        all_eos_ids = [tokenizer.eos_token_id] + [i for i in extra_ids if i != -1]
+        unique_eos_ids = list(dict.fromkeys(all_eos_ids))
+        gen_kwargs["eos_token_id"] = unique_eos_ids
+    else:
+        gen_kwargs["eos_token_id"] = [tokenizer.eos_token_id] + tokenizer.additional_special_tokens_ids
+    gen_kwargs["pad_token_id"] = tokenizer.pad_token_id
+
+    # Build EMA callbacks if enabled
+    if getattr(finetuning_args, "use_lora_ema", False):
+        callbacks = list(callbacks) if callbacks is not None else []
+        callbacks.append(LoraEmaCallback(finetuning_args))
+    if getattr(finetuning_args, "use_full_ema", False):
+        callbacks = list(callbacks) if callbacks is not None else []
+        callbacks.append(FullEmaCallback(finetuning_args))
+
+    trainer = CoMTTrainer(
+        anchor_supervisor=anchor_supervisor if finetuning_args.enable_anchor_tokens else None,
+        model=model,
+        args=training_args,
+        finetuning_args=finetuning_args,
+        data_collator=data_collator,
+        callbacks=callbacks,
+        gen_kwargs=gen_kwargs,
+        train_dataset=primary_train_dataset,
+        **tokenizer_module,
+        **metric_module,
+    )
+
+    additional_target = getattr(finetuning_args, "additional_target", None) or []
+    if isinstance(additional_target, str):
+        additional_target_set = {token.strip() for token in additional_target.split(",") if token.strip()}
+    else:
+        additional_target_set = {str(token).strip() for token in additional_target if str(token).strip()}
+
+    if "lm_head" in additional_target_set:
+        if hasattr(model, "config"):
+            try:
+                model.config.tie_word_embeddings = False
+            except Exception:
+                pass
+        logger.info_rank0(
+            "Skipping `model.tie_weights()` because `lm_head` is in `additional_target`; "
+            "embed_tokens and lm_head will be trained independently."
+        )
+    else:
+        model.tie_weights()
+    train_result = trainer.train(resume_from_checkpoint=training_args.resume_from_checkpoint)
+    trainer.log_metrics("train", train_result.metrics)
+    trainer.save_metrics("train", train_result.metrics)
+    trainer.save_state()
+
+    trainer.save_model()
+
+    # Create model card
+    create_modelcard_and_push(trainer, model_args, data_args, training_args, finetuning_args)

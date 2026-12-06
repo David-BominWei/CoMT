@@ -1,0 +1,37 @@
+# Shared CoMT code, installed into both the SFT and the RL environment:
+#   comt_model         <- src/model                     (added tokens, grounding heads, load_heads)
+#   depth_anything_v2  <- src/experts/depth_anything_v2 (vendored Depth Anything V2 model code)
+# The other parts are installed separately:
+#   pip install -e src/experts/sam3      (vendored SAM3, import name sam3)
+#   pip install -e src/train/rl          (verl fork + vero_reward + comt_rl)
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "comt"
+version = "0.1.0"
+description = "CoMT: shared model code (tokens, grounding heads) and vendored vision experts"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+dependencies = ["torch", "safetensors"]
+
+[project.optional-dependencies]
+# depth_anything_v2.dpt imports cv2 and torchvision
+experts = ["opencv-python-headless", "torchvision"]
+
+[tool.setuptools]
+packages = [
+    "comt_model",
+    "comt_model.heads",
+    "depth_anything_v2",
+    "depth_anything_v2.dinov2_layers",
+    "depth_anything_v2.util",
+]
+
+[tool.setuptools.package-dir]
+"comt_model" = "src/model"
+"comt_model.heads" = "src/model/heads"
+"depth_anything_v2" = "src/experts/depth_anything_v2"
+"depth_anything_v2.dinov2_layers" = "src/experts/depth_anything_v2/dinov2_layers"
+"depth_anything_v2.util" = "src/experts/depth_anything_v2/util"

@@ -1,0 +1,39 @@
+# Stage 2: pure Vero RL from Qwen3-VL-4B-Instruct. Step 250 is the OPD teacher (Vero-I) and the RL control row.
+# Run: scripts/train_teacher.sh
+# GSPO + dynamic sampling, KL 0.001 to the start policy. No span guard, no grounding reward, no head losses.
+defaults:
+  - common
+  - _self_
+
+hydra:
+  searchpath:
+    - pkg://verl.trainer.config
+
+data:
+  seed: 930
+  gen_batch_size: 128
+
+algorithm:
+  filter_groups:            # dynamic sampling: keep prompt groups whose accuracy varies; up to 10 generation batches per step
+    enable: true
+    metric: accuracy
+    max_num_gen_batches: 10
+
+actor_rollout_ref:
+  actor:
+    use_kl_loss: true
+    kl_loss_coef: 0.001
+    kl_loss_type: low_var_kl
+  ref:
+    fsdp_config:
+      param_offload: true
+  rollout:
+    gpu_memory_utilization: 0.55
+
+trainer:
+  project_name: comt_rl
+  total_training_steps: 600   # launched to 600; step 250 is the one used
+  save_freq: 10
+  max_actor_ckpt_to_keep: 2
+  resume_mode: auto
+  val_before_train: true

@@ -1,0 +1,83 @@
+# RL settings shared by every stage (text-only RL teacher, CoMT RL-1 / RL-2, pure ablation): data, model, reward,
+# lengths, batch, trainer. Based on Vero's gspo_qwen3vl.yaml, sized for 48 GB GPUs.
+# Not a primary config (primary configs set hydra.searchpath): use vero_teacher / comt_rl1 / comt_rl2 / comt_pure.
+defaults:
+  - vero_base
+  - _self_
+
+data:
+  train_files: "${oc.env:TRAIN_FILES}"
+  val_files: "${oc.env:VAL_FILES}"
+  image_root: "${oc.env:IMAGE_ROOT}"
+  train_batch_size: ${oc.decode:${oc.env:TRAIN_BATCH_SIZE,32}}
+  val_batch_size: ${oc.decode:${oc.env:VAL_BATCH_SIZE,256}}
+  max_pixels: 2359296        # 1536x1536 (about 2.3K visual tokens)
+  max_prompt_length: 4096
+  max_response_length: 12288  # math-like prompts get an 8K length budget; the length penalty reaches -1 at this cap
+  filter_overlong_prompts: true
+  normalize_bbox_to_1000: true  # Qwen3-VL uses 0-1000 relative coords (as in gspo_qwen3vl.yaml)
+  # Rows that need an LLM judge are not in the data. captioning_IF keeps only its 1,364 rule-verified
+  # instruction-following samples, at half weight (about 9% of each batch).
+  per_batch_domain_weights: "chart_ocr:1,knowledge_recognition:1,spatial_action:1,counting_grounding_search:1,stem:1,captioning_IF:0.5"
+
+actor_rollout_ref:
+  model:
+    path: "${oc.env:MODEL_PATH}"
+    use_fused_kernels: true  # avoid materializing [tokens x 151k] logits on 48GB cards
+  actor:
+    ppo_mini_batch_size: ${oc.decode:${oc.env:PPO_MINI_BATCH_SIZE,16}}  # 2 updates per step
+    checkpoint:
+      # hf_model: HF-format weights next to each checkpoint, which the export and the evaluation read
+      save_contents: ['model', 'optimizer', 'extra', 'hf_model']
+      load_contents: ['model', 'optimizer', 'extra']
+    # PPO_MAX_TOKEN_LEN: smaller micro-batches for a GPU that also hosts the grounding service
+    ppo_max_token_len_per_gpu: ${oc.decode:${oc.env:PPO_MAX_TOKEN_LEN,20480}}
+    fsdp_config:
+      # a 4B model fits without CPU offload; set ACTOR_OFFLOAD=true for larger models
+      param_offload: ${oc.decode:${oc.env:ACTOR_OFFLOAD,false}}
+      optimizer_offload: ${oc.decode:${oc.env:ACTOR_OFFLOAD,false}}
+  rollout:
+    # 0.7 on 8 GPUs, 0.55 on 4 GPUs (ROLLOUT_GPU_UTIL)
+    gpu_memory_utilization: ${oc.decode:${oc.env:ROLLOUT_GPU_UTIL,0.7}}
+    max_num_batched_tokens: 16384
+    log_prob_max_token_len_per_gpu: ${oc.decode:${oc.env:LOGP_MAX_TOKEN_LEN,32768}}
+  ref:
+    log_prob_max_token_len_per_gpu: ${oc.decode:${oc.env:LOGP_MAX_TOKEN_LEN,32768}}
+
+critic:
+  ppo_max_token_len_per_gpu: 16384
+  forward_max_token_len_per_gpu: 16384
+
+reward_model:
+  forward_max_token_len_per_gpu: 16384
+  reward_kwargs:
+    max_resp_len: 12288  # must equal data.max_response_length
+    # Answer reward: 0.8 * correctness + 0.3 * format - ell_d(L), with ell_d(L) = min(1, (L - B_d)+ / ramp).
+    #   B = 4096 by default and 8192 for the math-like abilities stem and chart_ocr. A response that did not finish
+    #   cleanly (hit the length cap or a guard-forced stop) gets unfinished_reward instead.
+    length_penalty_cfg:
+      enable: true
+      budget_other: 4096
+      budget_math: 8192
+      ramp: 4096
+      math_abilities: [stem, chart_ocr]
+      unfinished_reward: -1.5   # never above the reward of a finished response
+      format_bonus: 0.1         # added to the scorer's 0.2 format term (0.3 in total)
+      log: true
+    truncation_penalty: 0.0
+    overlong_buffer_cfg:
+      enable: false
+      len: 4096
+      penalty_factor: 1.0
+      log: true
+    llm_judge_kwargs:
+      timeout: 600
+
+trainer:
+  project_name: "comt_baselines"
+  logger: ["console", "wandb"]
+  total_training_steps: ${oc.decode:${oc.env:TOTAL_STEPS,200}}
+  save_freq: 50   # about 56 GB per checkpoint (optimizer state and HF weights included)
+  test_freq: 40
+  val_before_train: true
+  max_actor_ckpt_to_keep: null

@@ -1,0 +1,135 @@
+# CoMT stage 1: SFT warm-up. 1 epoch = 400 steps at effective batch 32.
+# Run with scripts/train_comt_stage1_warmup.sh: it sets the data and output paths, the gradient accumulation for
+# the GPU count, and the CoMT environment switches (bottleneck schedule, anchor-head lr, added-token re-init).
+# Values are the settings of the paper run. Keys marked [launcher] are overridden on the command line.
+
+### model
+model_name_or_path: Qwen/Qwen3-VL-4B-Instruct   # [launcher] set by the launcher (MODEL_PATH, default Qwen/Qwen3-VL-4B-Instruct)
+image_max_pixels: 65536
+video_max_pixels: 16384
+trust_remote_code: true
+add_tokens: "<|sam_start|>,<|sam_end|>,<|sam_pad|>,<|sam_empty|>,<|gdino_start|>,<|gdino_end|>,<|gdino_pad_1|>,<|gdino_pad_2|>,<|gdino_pad_3|>,<|gdino_pad_4|>,<|gdino_pad_5|>,<|gdino_pad_6|>,<|gdino_pad_7|>,<|gdino_pad_8|>,<|gdino_pad_9|>,<|gdino_pad_10|>,<|gdino_pad_11|>,<|gdino_pad_12|>,<|gdino_pad_13|>,<|gdino_pad_14|>,<|gdino_pad_15|>,<|gdino_pad_16|>,<|gdepth_start|>,<|gdepth_end|>,<|gdepth_pad|>,<point>,<point_end>"
+
+### method
+stage: comt
+do_train: true
+finetuning_type: full
+
+### CoMT grounding heads and their losses
+enable_anchor_tokens: true
+anchor_model_id: "sam3"
+sam_anchor_use_response_only: true
+sam_precomputed_masks_required: true
+sam_allow_zero_tokens: true
+sam_alignment_check: true
+sam_alignment_check_strict: false
+sam_drop_extra_anchor_groups: true
+sam_drop_extra_anchor_groups_warn_limit: 100
+sam_dynamic_max_tokens: 32
+sam_anchor_unit_span_per_mask: true
+sam_tokens_per_mask: 4
+sam3_teacher_bf16: true
+ce_loss_weight: 1.0
+sam_bce_loss_weight: 1.0
+sam_dice_loss_weight: 1.0
+anchor_loss_weight: 1.0
+anchor_sam_weight: 0.4
+train_on_empty_anchor_tokens_only: true
+sam_empty_loss_weight: 0.3
+enable_object_depth: true
+object_depth_weight: 0.3
+object_depth_margin: 0.1
+object_depth_masks_dir: ""   # [launcher] $COMT_SFT_DATA/sam_masks/sam3_1per_mask_depth
+enable_dino_head: true
+anchor_dino_weight: 0.3
+dino_masks_dir: ""   # [launcher] $COMT_SFT_DATA/sam_masks/sam3_1per_mask_dino
+dino_feature_dim: 1024
+dino_tau: 0.07
+dino_queue_size: 4096
+dino_center_ema: true
+dino_center_momentum: 0.99
+enable_gist_head: true
+global_gist_dir: ""   # [launcher] $COMT_SFT_DATA/global_gist
+anchor_gist_dino_weight: 0.3
+anchor_gist_depth_weight: 0.3
+gdepth_head_mode: level_recon
+gdepth_field_dir: ""   # [launcher] $COMT_SFT_DATA/depth_field
+gdepth_level_loss_weight: 1.0
+gdepth_da_tau: 0.07
+gdepth_da_queue: 4096
+gdepth_da_exclude_same_image: true
+gdepth_recon_mlp_hidden: 512
+gdepth_recon_use_conv: true
+gdepth_rec_weight: 1.0
+gdepth_grad_weight: 0.5
+gdepth_rank_weight: 0.1
+gdepth_huber_delta: 0.1
+gdepth_rank_pairs: 1024
+gdepth_rank_tau: 0.03
+gdepth_rank_margin: 0.0
+enable_pointer_head: true
+pointer_loss_weight: 0.1
+pointer_head_dim: 256
+pointer_token: "<point>"
+pointer_projection: true
+
+### text CE weighting, attention backend
+think_output_weight: 1.0
+think_weight_zero_prob: 0.0
+think_weight_warmup_steps: 200
+flash_attn: sdpa
+
+### dataset
+dataset: comt_sft
+template: qwen3_vl
+cutoff_len: 8192
+overwrite_cache: false
+preprocessing_num_workers: 8
+dataloader_num_workers: 0
+tokenized_path: ""   # [launcher] $COMT_OUTPUT_DIR/tokenized/comt_sft_instruct
+
+### output
+output_dir: ""   # [launcher] $COMT_OUTPUT_DIR/checkpoints/<run_name>
+run_name: comt_warmup
+logging_steps: 1
+save_steps: 50
+save_total_limit: 10
+plot_loss: true
+overwrite_output_dir: false
+save_only_model: true
+report_to: wandb
+
+### train
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8   # [launcher] 32 / number of GPUs (effective batch 32)
+learning_rate: 5.0e-6
+weight_decay: 0.0
+num_train_epochs: 1.0
+lr_scheduler_type: cosine
+warmup_ratio: 0.03
+bf16: true
+use_reentrant_gc: false
+ddp_find_unused_parameters: true
+ddp_timeout: 180000000
+enable_bottleneck_mask: true
+bottleneck_prob: 0.5
+seed: 7
+data_seed: 7
+
+### DINO field reconstruction, bottleneck, frozen modules, optimizer
+field_recon: true
+dino_field_dir: ""   # [launcher] $COMT_SFT_DATA/dino_field
+field_loss_mode: gc_rc
+dino_field_recon: true
+field_decoder_d_model: 256
+field_decoder_layers: 2
+freeze_vision_tower: true
+freeze_multi_modal_projector: false
+freeze_language_model: false
+deepspeed: configs/ds_z2.json   # [launcher] configs/ds_z2.json
+bottleneck_gist_tokens: "<|gdino_pad|>,<|gdino_pad_1|>,<|gdino_pad_2|>,<|gdino_pad_3|>,<|gdino_pad_4|>,<|gdino_pad_5|>,<|gdino_pad_6|>,<|gdino_pad_7|>,<|gdino_pad_8|>,<|gdino_pad_9|>,<|gdino_pad_10|>,<|gdino_pad_11|>,<|gdino_pad_12|>,<|gdino_pad_13|>,<|gdino_pad_14|>,<|gdino_pad_15|>,<|gdino_pad_16|>,<|gdepth_pad|>"
+optim: adamw_torch
+adam_beta1: 0.9
+adam_beta2: 0.999
+adam_epsilon: 1.0e-8
+max_grad_norm: 1.0
